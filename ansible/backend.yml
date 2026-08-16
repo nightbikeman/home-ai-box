@@ -60,7 +60,10 @@
     whisper_cpp_dir: /opt/whisper.cpp
     whisper_cpp_repo: https://github.com/ggml-org/whisper.cpp
     whisper_cpp_version: 592feef04a1802b18cbeffd0fd0eb5d02570c2ec
-    whisper_model: base.en
+    # base.en-q5_1 (quantized) measured ~6x faster to encode than plain
+    # fp16 base.en on this CPU (no AVX2 — quantized kernels apparently suit
+    # it far better) with negligible accuracy loss, and even beats tiny.en.
+    whisper_model: base.en-q5_1
     whisper_port: 8083
 
     tts_service_user: openedai-speech
@@ -69,6 +72,17 @@
     openedai_volumes:
       - openedai-voices
       - openedai-config
+    # Voices to have available; en_US-lessac-low is mapped to "alloy" below
+    # (the voice voice_assistant.py actually requests) since it measured
+    # ~14% faster than the original medium-quality libritts_r voice with no
+    # practical downside for a spoken-assistant use case. The other two are
+    # what the original manual setup already had pulled, kept available
+    # under their existing (non-default) voice names.
+    tts_voices:
+      - en_US-lessac-low
+      - en_GB-northern_english_male-medium
+      - en_US-libritts_r-medium
+    tts_default_voice: en_US-lessac-low
 
   tasks:
     - name: Install build dependencies
@@ -230,13 +244,14 @@
         creates: "{{ whisper_cpp_dir }}/build/bin/whisper-server"
       notify: restart whisper-server
 
-    - name: Download whisper base.en model
+    - name: Download whisper model
       ansible.builtin.get_url:
         url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{{ whisper_model }}.bin"
         dest: "{{ whisper_cpp_dir }}/models/ggml-{{ whisper_model }}.bin"
         owner: "{{ whisper_service_user }}"
         group: "{{ whisper_service_user }}"
         timeout: 600
+      notify: restart whisper-server
 
     - name: Install whisper-server systemd unit
       ansible.builtin.template:
@@ -291,6 +306,11 @@
         recurse: true
       loop: "{{ openedai_volume_paths.results }}"
 
+    - name: Set TTS volume path facts
+      ansible.builtin.set_fact:
+        openedai_voices_path: "{{ openedai_volume_paths.results[0].stdout }}"
+        openedai_config_path: "{{ openedai_volume_paths.results[1].stdout }}"
+
     - name: Pull openedai-speech image
       ansible.builtin.command: docker pull {{ openedai_speech_image }}
       changed_when: false
@@ -329,6 +349,28 @@
             --name openedai-speech
             --restart unless-stopped
             {{ openedai_speech_image }}
+
+        - name: Wait for openedai-speech to accept connections
+          ansible.builtin.wait_for:
+            host: 127.0.0.1
+            port: "{{ tts_port }}"
+            timeout: 60
+
+    - name: Download Piper voices
+      ansible.builtin.command: >
+        docker exec openedai-speech
+        piper --data-dir voices --download-dir voices --model {{ item }}
+      args:
+        creates: "{{ openedai_voices_path }}/{{ item }}.onnx"
+      loop: "{{ tts_voices }}"
+
+    - name: Install voice_to_speaker.yaml
+      ansible.builtin.template:
+        src: templates/voice_to_speaker.yaml.j2
+        dest: "{{ openedai_config_path }}/voice_to_speaker.yaml"
+        owner: "{{ tts_uid }}"
+        group: "{{ tts_gid }}"
+        mode: "0644"
 
   handlers:
     - name: restart llama-server

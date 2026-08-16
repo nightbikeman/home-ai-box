@@ -74,6 +74,31 @@ from the original manual setup) the first time this playbook ran for real.
 Also running on this box: `ollama.service` and an `open-webui` container. Neither is referenced
 anywhere in `backend.yml` — they're intentionally left alone, not part of this project's stack.
 
+### Performance tuning notes
+
+This box's CPU (AMD FX-8120, Bulldozer-era, AVX only — no AVX2/FMA) is old and weak, and that's
+the actual bottleneck, not thread count: `-t 8` was benchmarked against `-t 4` for both
+llama-server and whisper-server and 8 threads won both times (whisper especially: 18.6s → 31.4s
+encode time going from 8 to 4 threads), so don't "optimize" by dropping thread count.
+
+STT (whisper.cpp) was the dominant source of latency, not the LLM — real transcription of a
+~3s clip took ~19-33s with plain fp16 `base.en`. Quantizing to `base.en-q5_1` (same base model,
+just quantized — `whisper_model` var in `backend.yml`) measured ~6x faster (down to ~3-5s) with
+no meaningful accuracy loss, and was faster than even downgrading to `tiny.en`. If you need to go
+faster still, `tiny.en` or `tiny.en-q5_1` are the next things to try, in that order — but try a
+quantized variant of whatever size you're considering before assuming you need a smaller model,
+CPU without AVX2 seems to specifically dislike llama.cpp/whisper.cpp's fp16 kernels here.
+
+The LLM (Qwen3 1.7B, 11 t/s generation) was benchmarked against Qwen3 0.6B (~16 t/s, but high
+variance) — a real but modest win not worth the quality trade-off given STT was the actual
+bottleneck. `llama-bench`/`whisper-bench` (both already built at `<dir>/build/bin/`) are the right
+tools to re-check this if the model or hardware changes.
+
+TTS (`alloy` → `en_US-lessac-low`, chosen in `ansible/templates/voice_to_speaker.yaml.j2` /
+`tts_default_voice` var) was already fast (Piper, ~0.7x realtime on the original medium-quality
+voice) — switching to a low-quality voice only saved ~15%. Don't expect much more from tuning TTS
+further; it was never the bottleneck.
+
 ## Architecture
 
 The script is a single blocking loop (`main()`) that talks to three independent backend services
