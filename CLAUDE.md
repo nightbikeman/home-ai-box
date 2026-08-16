@@ -16,9 +16,8 @@ export FEDORA_HOST=192.168.x.x   # LAN IP of the backend box
 python3 voice_assistant.py
 ```
 
-Requires `gpiozero`, `requests`, `pydub` (and `ffmpeg` on the system), and must run on hardware
-with the AIY Voice Bonnet attached — it will not run usefully off-Pi since it opens `plughw:0,0`
-and GPIO pins directly.
+Requires `gpiozero` and `requests`, and must run on hardware with the AIY Voice Bonnet attached —
+it will not run usefully off-Pi since it opens `plughw:0,0` and GPIO pins directly.
 
 ## Deployment
 
@@ -61,10 +60,21 @@ process — there is no persistence or trimming, so very long-running sessions w
 context sent to the LLM on every turn.
 
 Flow per turn: `record_audio()` (button-gated `arecord` subprocess, LED on while recording) →
-`transcribe()` → append to `conversation` → `get_llm_response()` (LED blinks while waiting) →
-`strip_markdown()` (the LLM is a text model with no notion it's being spoken aloud, so markdown
-artifacts have to be stripped before TTS) → `speak()` (fetches MP3, converts to WAV via pydub,
-plays with `aplay`).
+`transcribe()` → append to `conversation` → `stream_and_speak()` (LED blinks throughout).
+
+The Fedora backend has no GPU, so the LLM and TTS stages are the slow part of a turn and
+`stream_and_speak()` is built around hiding that latency rather than eating it serially:
+`stream_llm_response()` reads the chat completion as an SSE stream and yields content deltas as
+the model produces them; `stream_and_speak()` buffers those deltas and, each time a sentence
+boundary appears (`SENTENCE_END_RE`), hands the completed sentence off to a background thread
+(`speech_worker`) via a `queue.Queue`. That thread runs `strip_markdown()` (the LLM has no notion
+it's being spoken aloud, so markdown artifacts have to be stripped before TTS) then `speak()` —
+fetch WAV directly from the TTS endpoint (`response_format: wav`, Piper's native format, so no
+mp3-decode/re-encode round trip) and pipe it straight into `aplay`'s stdin. The effect: the first
+sentence starts playing as soon as it's synthesized, while the LLM is still generating the rest of
+the reply, instead of the whole reply being generated and then the whole reply being synthesized
+before any audio plays. `stream_and_speak()` returns the full reply text (for `conversation`) only
+after the sentence queue has fully drained.
 
 The LED (GPIO 25) is a plain on/off single-color LED, not RGB — don't add color-based status
 signaling, only on/off/blink.

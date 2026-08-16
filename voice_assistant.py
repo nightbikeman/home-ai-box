@@ -8,7 +8,8 @@ Hardware: Raspberry Pi + Google AIY Voice Kit (Voice Bonnet)
   - LED: GPIO 25, plain single-color (green), on/off + blink only — NOT RGB
 
 Backend services (all running on a Fedora box on the LAN, IP set via
-the FEDORA_HOST environment variable):
+the FEDORA_HOST environment variable). The Fedora box is CPU-only (no
+GPU), so the LLM and TTS stages are the slow part of each turn:
   - whisper.cpp server on port 8083 — speech-to-text, endpoint is
     /inference (NOT the OpenAI-style /v1/audio/transcriptions path)
   - llama-server (llama.cpp) on port 8081 — chat completions,
@@ -20,19 +21,29 @@ the FEDORA_HOST environment variable):
   - openedai-speech (Piper-based, CPU-only) on port 8000 —
     text-to-speech, OpenAI-compatible /v1/audio/speech
 
+To keep things feeling responsive despite the slow backend, the LLM
+reply is streamed and split into sentences as they arrive; each
+sentence is synthesized and played on a background thread while the
+LLM keeps generating the next one. This means the user starts hearing
+the reply after the first sentence is ready, instead of waiting for
+the whole response to be generated AND spoken before anything plays.
+TTS audio is requested as WAV directly (Piper's native format) so
+there's no mp3-decode/re-encode round trip on the Pi before playback.
+
 Run with:
     export FEDORA_HOST=192.168.x.x   # Fedora box's LAN IP
     python3 voice_assistant.py
 
-Requires: gpiozero, requests, pydub (+ ffmpeg installed on the system)
+Requires: gpiozero, requests
 """
 
+import json
 import os
+import queue
 import re
 import subprocess
+import threading
 import requests
-from pathlib import Path
-from pydub import AudioSegment
 from gpiozero import Button, LED
 
 FEDORA_HOST = os.environ["FEDORA_HOST"]
@@ -42,6 +53,7 @@ TTS_URL = f"http://{FEDORA_HOST}:8000/v1/audio/speech"
 
 button = Button(23)
 led = LED(25)
+session = requests.Session()
 
 SYSTEM_PROMPT = (
     "Your name is speaker, you can answer all kinds of questions for me. "
@@ -49,6 +61,8 @@ SYSTEM_PROMPT = (
     "formatting like asterisks, bullet points, or headers — respond in plain, "
     "natural spoken sentences only. /no_think"
 )
+
+SENTENCE_END_RE = re.compile(r'(?<=[.!?])\s+')
 
 
 def record_audio():
@@ -69,15 +83,27 @@ def record_audio():
 
 def transcribe():
     with open("query.wav", "rb") as f:
-        resp = requests.post(WHISPER_URL, files={"file": f})
+        resp = session.post(WHISPER_URL, files={"file": f})
     resp.raise_for_status()
     return resp.json()["text"]
 
 
-def get_llm_response(messages):
-    resp = requests.post(LLM_URL, json={"messages": messages})
+def stream_llm_response(messages):
+    """Yield content deltas as the LLM generates them (SSE streaming)."""
+    resp = session.post(LLM_URL, json={"messages": messages, "stream": True}, stream=True)
     resp.raise_for_status()
-    return resp.json()["choices"][0]["message"]["content"]
+    for line in resp.iter_lines():
+        if not line:
+            continue
+        line = line.decode("utf-8")
+        if not line.startswith("data: "):
+            continue
+        data = line[len("data: "):]
+        if data == "[DONE]":
+            break
+        delta = json.loads(data)["choices"][0]["delta"].get("content")
+        if delta:
+            yield delta
 
 
 def strip_markdown(text):
@@ -94,22 +120,67 @@ def strip_markdown(text):
     return text.strip()
 
 
-def speak(text):
-    text = strip_markdown(text)
-    resp = requests.post(TTS_URL, json={
+def synthesize(text):
+    resp = session.post(TTS_URL, json={
         "model": "tts-1",
         "voice": "alloy",
-        "input": text
+        "input": text,
+        "response_format": "wav",
     })
     resp.raise_for_status()
+    return resp.content
 
-    speech_mp3 = Path(__file__).parent / "speech.mp3"
-    with open(speech_mp3, "wb") as f:
-        f.write(resp.content)
 
-    audio = AudioSegment.from_mp3(speech_mp3)
-    audio.export("speech.wav", format="wav")
-    subprocess.run(["aplay", "-D", "plughw:0,0", "speech.wav"])
+def play(audio_bytes):
+    proc = subprocess.Popen(["aplay", "-D", "plughw:0,0", "-q", "-"], stdin=subprocess.PIPE)
+    proc.communicate(audio_bytes)
+
+
+def speak(text):
+    text = strip_markdown(text)
+    if not text:
+        return
+    play(synthesize(text))
+
+
+def speech_worker(sentence_queue):
+    while True:
+        sentence = sentence_queue.get()
+        if sentence is None:
+            sentence_queue.task_done()
+            return
+        speak(sentence)
+        sentence_queue.task_done()
+
+
+def stream_and_speak(messages):
+    """Stream the LLM reply, speaking each sentence as soon as it's ready.
+
+    Returns the full reply text once generation and speaking are done.
+    """
+    sentence_queue = queue.Queue()
+    worker = threading.Thread(target=speech_worker, args=(sentence_queue,), daemon=True)
+    worker.start()
+
+    buffer = ""
+    reply_parts = []
+    try:
+        for delta in stream_llm_response(messages):
+            reply_parts.append(delta)
+            buffer += delta
+            while True:
+                match = SENTENCE_END_RE.search(buffer)
+                if not match:
+                    break
+                sentence, buffer = buffer[:match.end()], buffer[match.end():]
+                sentence_queue.put(sentence)
+        if buffer.strip():
+            sentence_queue.put(buffer)
+    finally:
+        sentence_queue.put(None)
+        sentence_queue.join()
+
+    return "".join(reply_parts)
 
 
 def main():
@@ -123,14 +194,12 @@ def main():
 
         led.blink(on_time=0.3, off_time=0.3)
         try:
-            reply = get_llm_response(conversation)
+            reply = stream_and_speak(conversation)
         finally:
             led.off()
 
         print(f"Assistant says: {reply}")
         conversation.append({"role": "assistant", "content": reply})
-
-        speak(reply)
 
 
 if __name__ == "__main__":

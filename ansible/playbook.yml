@@ -38,9 +38,7 @@
       ansible.builtin.apt:
         name:
           - python3-requests
-          - python3-pydub
           - python3-pip
-          - ffmpeg
         state: present
         update_cache: true
 
