@@ -295,6 +295,24 @@ def execute_tool(name, arguments_json):
     return json.dumps({"error": f"unknown tool: {name}"})
 
 
+# Piper can't pronounce these — it either skips them silently or reads out
+# a garbled description depending on the voice. Covers the Unicode ranges
+# actually seen in live output (flags, weather/star/emphasis symbols, etc)
+# plus the joiner/variation-selector codepoints used to combine them.
+EMOJI_RE = re.compile(
+    "["
+    "\U0001F1E6-\U0001F1FF"  # regional indicators (flag emoji, e.g. \U0001F1EC\U0001F1E7)
+    "\U0001F300-\U0001FAFF"  # symbols & pictographs, emoticons, transport, supplemental, extended-A
+    "\U00002600-\U000027BF"  # misc symbols and dingbats
+    "\U00002B00-\U00002BFF"  # misc symbols and arrows
+    "\U00002300-\U000023FF"  # misc technical
+    "\U0000FE0F"             # variation selector-16 (emoji presentation)
+    "\U0000200D"             # zero-width joiner (combines multi-part emoji)
+    "]+",
+    flags=re.UNICODE,
+)
+
+
 def strip_markdown(text):
     text = re.sub(r'(\*\*|__)(.*?)\1', r'\2', text)
     text = re.sub(r'(\*|_)(.*?)\1', r'\2', text)
@@ -304,6 +322,7 @@ def strip_markdown(text):
     text = re.sub(r'^[\s]*[-*+]\s+', '', text, flags=re.MULTILINE)
     text = re.sub(r'^\s*\d+\.\s+', '', text, flags=re.MULTILINE)
     text = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', text)
+    text = EMOJI_RE.sub('', text)
     text = re.sub(r'\n{2,}', '. ', text)
     text = re.sub(r'\s{2,}', ' ', text)
     return text.strip()
