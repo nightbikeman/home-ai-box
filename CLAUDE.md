@@ -145,28 +145,60 @@ they're more specific than the general current-events pattern — "current weath
 `get_weather`, not `web_search`). Intentionally broad rather than narrowly precise — a
 false-positive match just costs one extra tool round trip, not correctness.
 
-**Important gotcha, worth re-testing if this ever seems flaky again**: forcing a *specific named*
-function via `tool_choice: {"type": "function", "function": {"name": "web_search"}}` turned out to
-be unreliable on this llama-server build — confirmed by repeatedly sending the *exact same request*
-and getting inconsistent results (sometimes a proper tool call, sometimes it just answered directly
-anyway, `tool_calls: null`, no error). `tool_choice: "required"` (must call *some* tool, model's
-own choice which) was reliable across repeated identical requests in the same testing, and with
-only two clearly-distinct tools the model reliably picks the correct one anyway. So
-`stream_and_speak()` uses `"required"` when `FORCE_TOOL_PATTERNS` matches, not a pinned function
-name — the matched pattern's tool name is used for logging only, not sent as a constraint.
+**Important gotcha, worth re-testing after any llama.cpp version bump**: forcing a *specific named*
+function via `tool_choice: {"type": "function", "function": {"name": "web_search"}}` while *all*
+tools are offered is unreliable on this llama-server build — confirmed by repeatedly sending the
+*exact same request* and getting inconsistent results (sometimes a proper tool call; sometimes it
+just answered directly anyway with `tool_calls: null`, no error; sometimes it produced *both*
+free-text content and a tool call in the same response, including a stray leaked `</think>` —
+likely a `/no_think` + forced-`tool_choice` interaction; sometimes it spiralled into a degenerate
+repetition loop instead of ever producing a tool call — reproduced a **25-minute** runaway
+generation this way before `max_tokens` was added, see below). `tool_choice: "required"` with the
+full tools list was more reliable but still not fully — and when it did misfire, it sometimes
+picked the *wrong* tool from the two available (e.g. answered a Prime Minister question by calling
+`get_weather`). The fix that actually made this reliable in testing (4/4, and holds up across
+repeated runs since): when `FORCE_TOOL_PATTERNS` matches, **restrict the `tools` array itself to
+just that one matched tool** (not both), still with `tool_choice: "required"`. With no other tool
+to possibly pick, there's no ambiguity left for the model to get wrong. See the `TOOLS_BY_NAME`
+lookup and `tools=[TOOLS_BY_NAME[forced_tool]]` in `stream_and_speak()`.
 
-This fixed the *wrong-tool-or-no-tool* failure reliably (confirmed 3/3 repeated identical queries).
-It does **not** fully fix answer quality, though: even with a successful, relevant search, the
-model can still blend the correct search-confirmed name with stale memorized detail — e.g.
-correctly says "Donald J. Trump" is the current US president (search-confirmed) but then adds "he
-served 2017 to 2021" from training-data memory, even when the search results it just received
-explicitly state "47th president... since January 20, 2025." Reproduced 3/3 times, so it's a
-systematic small-model synthesis bias (strong prior toward heavily-trained facts about
-well-known people), not a one-off search-quality fluke. Still open if it comes up again — would
-need either a bigger/better-instruction-following model, or explicit prompting to prefer the tool
-result over prior knowledge when they conflict.
+Even the single-tool-restricted forced round can *still* occasionally degenerate (seen live, more
+rarely) — so `run_llm_turn()` treats *all* content from a forced round (`speak_live=False`) as
+untrustworthy no matter what: it's never spoken, live or as a fallback. If the round doesn't
+produce a tool call, `stream_and_speak()` discards that content outright and retries the same turn
+completely unconstrained (`tool_choice="auto"`, all tools available) rather than assuming leftover
+content is a real answer — this is why `MAX_TOOL_ROUNDS` is 3, not 2: forced attempt, retry (which
+may itself call a tool), then a final round to synthesize from any tool result.
 
-`stream_llm_response()` sends `tools=TOOLS` on every request and, while streaming, reassembles
+Two more backstops layered on top, both driven by the same real 25-minute-hang incident:
+- `max_tokens: 400` on every LLM request (`stream_llm_response()`) — bounds worst-case generation
+  time to roughly `max_tokens / (observed ~9-11 t/s)` regardless of what the model does.
+- `REPEAT_LIMIT = 3` in `run_llm_turn()` — if the same sentence appears 3 times in a row, generation
+  is aborted early (closes the streaming connection). This only catches exact immediate repeats,
+  not slower cycles — also seen live, a ~3-sentence loop repeating in rotation slipped past it, and
+  separately a single repeated token with no sentence-ending punctuation accumulated inside one
+  never-terminated "sentence" and slipped past it too. `max_tokens` is the real backstop that
+  covers those gaps; treat `REPEAT_LIMIT` as a nice-to-have that shortens the *common* case, not a
+  complete guarantee.
+
+None of this fully fixes answer *quality*, only reliability/safety. Even with a successful, relevant
+search, the model can still: blend a correct search-confirmed name with stale memorized detail (a
+still-open, older finding); conflate two *different* search-result snippets about different points
+in time into one confused sentence (seen live: correctly named a cycling race's 2026 winner, but
+appended a detail lifted from a different snippet about that same rider's earlier career, worded so
+it read as if both applied to 2026); or just give a technically-not-wrong but unhelpfully generic
+non-answer when it decides (correctly) that no tool call is needed (seen live: asked "where is
+Australia", got continent-and-culture filler with no actual location). These are general small-model
+synthesis/quality limitations, not tool-calling bugs, and are still open.
+
+`build_system_prompt()` (not a static constant — called fresh each turn in `main()`, so the date
+stays current) interpolates today's date. This isn't just for "what's the date" questions: without
+it, the model has no way to know how stale its own training data is, and that leaked into things
+like the search queries it wrote — confirmed live, it searched `"UK Prime Minister 2023"` (its own
+guess at the current year) instead of a year-agnostic query, which biased results toward outdated
+pages. The system prompt also explicitly tells it not to guess a year in search queries.
+
+`stream_llm_response()` sends the (possibly restricted, see above) tools list on every request and, while streaming, reassembles
 tool-call argument fragments by index (OpenAI streaming tool-calls arrive as many small JSON-text
 deltas, not one chunk — verified against the real SSE output). It yields content deltas as before,
 but now also *returns* any accumulated tool calls via `StopIteration.value` once exhausted (a
