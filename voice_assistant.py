@@ -204,12 +204,13 @@ def main():
 
     while True:
         record_audio()
-        text = transcribe()
-        logger.info(f"You said: {text}")
-        conversation.append({"role": "user", "content": text})
 
         led.blink(on_time=0.3, off_time=0.3)
         try:
+            text = transcribe()
+            logger.info(f"You said: {text}")
+            conversation.append({"role": "user", "content": text})
+
             reply = stream_and_speak(conversation)
         finally:
             led.off()
