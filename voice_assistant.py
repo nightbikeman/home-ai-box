@@ -27,6 +27,12 @@ GPU), so the LLM and TTS stages are the slow part of each turn:
     small 1.7B model won't reliably use the tool unless told to in the
     system prompt — it'll happily hallucinate an answer instead of
     calling it, so don't drop that instruction.
+  - weather-service (weather_service.py, deployed alongside the above)
+    on port 8091 — gives the LLM a get_weather tool call (Open-Meteo,
+    no API key). Defaults to Portishead, UK if the model doesn't pass
+    a location — SYSTEM_PROMPT also tells it that's our default
+    location so it fills that in itself for "what's the weather like"
+    style questions with no place named.
 
 To keep things feeling responsive despite the slow backend, the LLM
 reply is streamed and split into sentences as they arrive; each
@@ -64,6 +70,7 @@ WHISPER_URL = f"http://{FEDORA_HOST}:8083/inference"
 LLM_URL = f"http://{FEDORA_HOST}:8081/v1/chat/completions"
 TTS_URL = f"http://{FEDORA_HOST}:8000/v1/audio/speech"
 SEARCH_URL = f"http://{FEDORA_HOST}:8090/search"
+WEATHER_URL = f"http://{FEDORA_HOST}:8091/weather"
 
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice_assistant.log")
 
@@ -82,10 +89,14 @@ SYSTEM_PROMPT = (
     "Your name is speaker, you can answer all kinds of questions for me. "
     "You are a voice assistant with no visual display, so never use markdown "
     "formatting like asterisks, bullet points, or headers — respond in plain, "
-    "natural spoken sentences only. You have access to a web_search tool — use "
-    "it for any question about current events, people currently holding a "
-    "position or office, dates, prices, or other facts that may have changed "
-    "since your training — never answer those from memory. /no_think"
+    "natural spoken sentences only. You are located in Portishead, UK — use "
+    "that as the default location for any question involving a place (like "
+    "weather) when no other location is given. You have access to a "
+    "web_search tool — use it for any question about current events, people "
+    "currently holding a position or office, dates, prices, or other facts "
+    "that may have changed since your training — never answer those from "
+    "memory. You also have a get_weather tool for current weather/forecast "
+    "questions — always use it rather than guessing. /no_think"
 )
 
 TOOLS = [
@@ -103,23 +114,56 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": (
+                "Get the current weather and today's forecast for a location. "
+                "If the user doesn't specify a location, omit it — it defaults "
+                "to our home location."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "location": {
+                        "type": "string",
+                        "description": "City/place name, e.g. 'Paris'. Omit for our default location.",
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
 ]
 
 MAX_TOOL_ROUNDS = 2
 
-# Qwen3 1.7B is unreliable about actually calling web_search even with the
+# Qwen3 1.7B is unreliable about actually calling a tool even with the
 # SYSTEM_PROMPT instruction — confirmed live: "who is the current U.S.
-# president" and "who's the UK's Prime Minister" both skipped the tool call
+# president" and "who's the UK's Prime Minister" both skipped web_search
 # and answered from stale memory, while very similar phrasing elsewhere
-# correctly triggered it. As a deterministic safety net, force the tool call
-# (via tool_choice) when the question matches an obvious current-events
-# pattern, instead of leaving it entirely to the model's judgment. A false
-# positive here just costs one extra search round trip, not correctness.
-FORCE_SEARCH_RE = re.compile(
-    r'\b(current(ly)?|right now|these days|nowadays|latest|today|this year|'
-    r'president|prime minister)\b',
-    re.IGNORECASE,
-)
+# correctly triggered it. As a deterministic safety net, force the relevant
+# tool call (via tool_choice) when the question obviously matches, instead
+# of leaving it entirely to the model's judgment. A false positive here
+# just costs one extra tool round trip, not correctness. Checked in order —
+# weather is more specific than the general current-events pattern, so it's
+# listed first (a query like "current weather" should force get_weather,
+# not web_search).
+FORCE_TOOL_PATTERNS = [
+    (
+        re.compile(r'\b(weather|forecast|temperature outside|raining|snowing|sunny|cloudy)\b', re.IGNORECASE),
+        "get_weather",
+    ),
+    (
+        re.compile(
+            r'\b(current(ly)?|right now|these days|nowadays|latest|today|this year|'
+            r'president|prime minister)\b',
+            re.IGNORECASE,
+        ),
+        "web_search",
+    ),
+]
 
 SENTENCE_END_RE = re.compile(r'(?<=[.!?])\s+')
 
@@ -194,16 +238,24 @@ def web_search(query):
     return json.dumps(resp.json()["results"])
 
 
+def get_weather(location):
+    resp = session.get(WEATHER_URL, params={"location": location} if location else {}, timeout=15)
+    resp.raise_for_status()
+    return json.dumps(resp.json())
+
+
 def execute_tool(name, arguments_json):
     try:
         arguments = json.loads(arguments_json) if arguments_json else {}
     except json.JSONDecodeError:
         arguments = {}
-    if name == "web_search":
-        try:
+    try:
+        if name == "web_search":
             return web_search(arguments.get("query", ""))
-        except requests.RequestException as e:
-            return json.dumps({"error": str(e)})
+        if name == "get_weather":
+            return get_weather(arguments.get("location", ""))
+    except requests.RequestException as e:
+        return json.dumps({"error": str(e)})
     return json.dumps({"error": f"unknown tool: {name}"})
 
 
@@ -301,17 +353,19 @@ def stream_and_speak(messages):
     final reply text for the caller to append as the assistant's turn.
     """
     last_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
-    force_search = bool(FORCE_SEARCH_RE.search(last_user))
-    if force_search:
-        logger.info("Forcing web_search tool call (current-events phrasing detected)")
+    forced_tool = next((name for pattern, name in FORCE_TOOL_PATTERNS if pattern.search(last_user)), None)
+    if forced_tool:
+        # tool_choice forcing a *specific* named function turned out to be
+        # unreliable on this llama-server build (confirmed: identical
+        # requests sometimes ignored it and answered directly anyway).
+        # tool_choice="required" (must call *some* tool, model's choice
+        # which) was reliable in the same testing, and with only a couple
+        # of clearly-distinct tools the model picks the right one anyway.
+        logger.info(f"Forcing a tool call (matched pattern suggests {forced_tool!r})")
 
     reply = ""
     for round_num in range(MAX_TOOL_ROUNDS):
-        tool_choice = (
-            {"type": "function", "function": {"name": "web_search"}}
-            if force_search and round_num == 0
-            else "auto"
-        )
+        tool_choice = "required" if forced_tool and round_num == 0 else "auto"
         reply, tool_calls = run_llm_turn(messages, tool_choice=tool_choice)
         if not tool_calls:
             return reply

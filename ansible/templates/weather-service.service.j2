@@ -1,0 +1,15 @@
+[Unit]
+Description=Weather tool service for the voice assistant's LLM
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{ weather_service_dir }}
+ExecStart=/usr/bin/python3 -m uvicorn weather_service:app --host 0.0.0.0 --port {{ weather_port }}
+Restart=always
+User={{ weather_service_user }}
+Group={{ weather_service_user }}
+
+[Install]
+WantedBy=multi-user.target

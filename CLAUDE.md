@@ -53,11 +53,12 @@ ansible-playbook -i inventory.ini backend.yml
 
 It builds `llama-server` and `whisper-server` from source (pinned commits, `-march=native`,
 CPU-only — no BLAS/CUDA, this box has no GPU), downloads the pinned GGUF/ggml models, runs
-openedai-speech (TTS) as a Docker container, and deploys `search_service.py` (a small FastAPI app
-giving the LLM a web-search tool call — see "Tool calling" below). All four land at the exact
-ports/paths `voice_assistant.py` already expects, and each runs as its own dedicated unprivileged
-system user (`llama-server`, `whisper-server`, `openedai-speech`, `search-service`) rather than a
-shared human login. Rebuilding
+openedai-speech (TTS) as a Docker container, and deploys `search_service.py` and
+`weather_service.py` (small FastAPI apps giving the LLM web-search and weather tool calls — see
+"Tool calling" below). All five land at the exact ports/paths `voice_assistant.py` already
+expects, and each runs as its own dedicated unprivileged system user (`llama-server`,
+`whisper-server`, `openedai-speech`, `search-service`, `weather-service`) rather than a shared
+human login. Rebuilding
 takes several minutes and restarts `llama-server`/`whisper-server`, so the Pi assistant is briefly
 unavailable while it runs — but that only happens when the pinned commit actually changes
 (`creates` guards + git-changed-triggers-rebuild); confirmed idempotent (`changed=0`) on a rerun
@@ -118,31 +119,52 @@ on a Fedora box on the LAN (address supplied via `FEDORA_HOST`, no service disco
 - **search-service** (port 8090) — `search_service.py`, a small FastAPI app (deployed to the
   Fedora box, not the Pi) exposing `GET /search?q=...&n=...`, giving the LLM a `web_search` tool
   call. See "Tool calling" below.
+- **weather-service** (port 8091) — `weather_service.py`, wraps Open-Meteo (geocoding + forecast,
+  no API key) as `GET /weather?location=...`, giving the LLM a `get_weather` tool call. Defaults
+  to Portishead, UK if no location is given — `SYSTEM_PROMPT` tells the model that's our default
+  location so it omits the argument itself for unqualified questions, but the service defaults too
+  as a backstop. Note: Open-Meteo's geocoder wants a bare place name, not `"City, Country"` — the
+  service strips at the first comma before geocoding.
 
 ### Tool calling
 
 Qwen3 1.7B supports OpenAI-style tool calling (verified against the actual deployed build), but a
 model this small won't reliably choose to call a tool on its own — it'll confidently hallucinate
 an answer instead (confirmed: asked who the UK PM is, it invented a nonexistent name with
-self-contradictory dates). `SYSTEM_PROMPT` explicitly instructs it to call `web_search` for
-current-events/fact questions rather than answer from memory — don't drop that instruction, tool
-availability alone isn't enough with a model this size.
+self-contradictory dates). `SYSTEM_PROMPT` explicitly instructs it to use `web_search`/`get_weather`
+for current-events/weather questions rather than answer from memory — don't drop that instruction,
+tool availability alone isn't enough with a model this size.
 
 Even with that instruction, tool-call invocation is inconsistent, not just occasionally wrong —
 confirmed live on the Pi's own log: "who is the current U.S. president" and "who's the UK's Prime
 Minister" both silently skipped the tool and answered from stale memory, while near-identical
 phrasing elsewhere correctly triggered it. Prompting alone isn't reliable enough at this model
-size, so `FORCE_SEARCH_RE` in `voice_assistant.py` is a deterministic backstop: if the latest user
-message matches an obvious current-events pattern (current/right now/latest/today/president/prime
-minister/etc.), `stream_and_speak()` sets `tool_choice` to force the `web_search` function on the
-first round instead of leaving it as `"auto"` (confirmed llama-server honors a forced
-`tool_choice` on this build). A false-positive match just costs one extra search round trip, not
-correctness, so the pattern is intentionally broad rather than narrowly precise. This doesn't fix
-search *result* quality, though — DuckDuckGo's top snippets aren't always clearly dated, and the
-model can still blend a correct search-confirmed name with stale memorized detail (e.g. correctly
-identifying the current US president by name but then adding an incorrect stale term-date) when
-the snippets it got back are ambiguous. That's a search-relevance problem, not a tool-calling one,
-and is still open if it comes up again.
+size, so `FORCE_TOOL_PATTERNS` in `voice_assistant.py` is a deterministic backstop: a list of
+`(regex, tool_name)` pairs checked against the latest user message (weather patterns first, since
+they're more specific than the general current-events pattern — "current weather" should force
+`get_weather`, not `web_search`). Intentionally broad rather than narrowly precise — a
+false-positive match just costs one extra tool round trip, not correctness.
+
+**Important gotcha, worth re-testing if this ever seems flaky again**: forcing a *specific named*
+function via `tool_choice: {"type": "function", "function": {"name": "web_search"}}` turned out to
+be unreliable on this llama-server build — confirmed by repeatedly sending the *exact same request*
+and getting inconsistent results (sometimes a proper tool call, sometimes it just answered directly
+anyway, `tool_calls: null`, no error). `tool_choice: "required"` (must call *some* tool, model's
+own choice which) was reliable across repeated identical requests in the same testing, and with
+only two clearly-distinct tools the model reliably picks the correct one anyway. So
+`stream_and_speak()` uses `"required"` when `FORCE_TOOL_PATTERNS` matches, not a pinned function
+name — the matched pattern's tool name is used for logging only, not sent as a constraint.
+
+This fixed the *wrong-tool-or-no-tool* failure reliably (confirmed 3/3 repeated identical queries).
+It does **not** fully fix answer quality, though: even with a successful, relevant search, the
+model can still blend the correct search-confirmed name with stale memorized detail — e.g.
+correctly says "Donald J. Trump" is the current US president (search-confirmed) but then adds "he
+served 2017 to 2021" from training-data memory, even when the search results it just received
+explicitly state "47th president... since January 20, 2025." Reproduced 3/3 times, so it's a
+systematic small-model synthesis bias (strong prior toward heavily-trained facts about
+well-known people), not a one-off search-quality fluke. Still open if it comes up again — would
+need either a bigger/better-instruction-following model, or explicit prompting to prefer the tool
+result over prior knowledge when they conflict.
 
 `stream_llm_response()` sends `tools=TOOLS` on every request and, while streaming, reassembles
 tool-call argument fragments by index (OpenAI streaming tool-calls arrive as many small JSON-text

@@ -2,10 +2,10 @@
 # Reproduces the whisper.cpp / llama.cpp / openedai-speech (TTS) stack that
 # was set up by hand on the Fedora inference box, as Ansible, so changes to
 # build flags / model / threads can be made by editing this file and
-# re-running it instead of SSHing in and tinkering. Also deploys
-# search-service, a small FastAPI app giving the LLM a web_search tool call
-# (see search_service.py) — the one service here that wasn't part of the
-# original manual setup.
+# re-running it instead of SSHing in and tinkering. Also deploys two tool
+# services that give the LLM function-calling abilities the original manual
+# setup didn't have: search-service (web_search, see search_service.py) and
+# weather-service (get_weather, see weather_service.py).
 #
 # Deliberately does NOT touch ollama.service or the open-webui container
 # also running on this box — those are left alone, no tasks here reference
@@ -26,9 +26,9 @@
 #
 # Each service runs as its own dedicated, unprivileged system user (not the
 # shared human login `steve` the manual setup used) — llama-server,
-# whisper-server, openedai-speech, and search-service respectively. The
-# build/model directories and, for TTS, the two named Docker volumes are all
-# chowned to match.
+# whisper-server, openedai-speech, search-service, and weather-service
+# respectively. The build/model directories and, for TTS, the two named
+# Docker volumes are all chowned to match.
 #
 # Rebuilds only happen when the pinned commit actually changes: the build
 # step is guarded by `creates` against the resulting binary, and the source
@@ -91,6 +91,10 @@
     search_service_dir: /opt/search-service
     search_port: 8090
 
+    weather_service_user: weather-service
+    weather_service_dir: /opt/weather-service
+    weather_port: 8091
+
   tasks:
     - name: Install build dependencies
       ansible.builtin.dnf:
@@ -113,6 +117,7 @@
         - "{{ whisper_service_user }}"
         - "{{ tts_service_user }}"
         - "{{ search_service_user }}"
+        - "{{ weather_service_user }}"
 
     # --- llama.cpp -------------------------------------------------------
 
@@ -391,12 +396,13 @@
         group: "{{ search_service_user }}"
         mode: "0755"
 
-    - name: Install search-service Python dependencies
+    - name: Install search/weather service Python dependencies
       ansible.builtin.pip:
         name:
           - fastapi
           - "uvicorn[standard]"
           - ddgs
+          - requests
         extra_args: --break-system-packages
 
     - name: Deploy search_service.py
@@ -422,6 +428,39 @@
         enabled: true
         state: started
 
+    # --- weather tool service --------------------------------------------
+
+    - name: Ensure weather-service directory exists
+      ansible.builtin.file:
+        path: "{{ weather_service_dir }}"
+        state: directory
+        owner: "{{ weather_service_user }}"
+        group: "{{ weather_service_user }}"
+        mode: "0755"
+
+    - name: Deploy weather_service.py
+      ansible.builtin.copy:
+        src: ../weather_service.py
+        dest: "{{ weather_service_dir }}/weather_service.py"
+        owner: "{{ weather_service_user }}"
+        group: "{{ weather_service_user }}"
+        mode: "0644"
+      notify: restart weather-service
+
+    - name: Install weather-service systemd unit
+      ansible.builtin.template:
+        src: templates/weather-service.service.j2
+        dest: /etc/systemd/system/weather-service.service
+        mode: "0644"
+      notify: restart weather-service
+
+    - name: Enable and start weather-service
+      ansible.builtin.systemd:
+        name: weather-service
+        daemon_reload: true
+        enabled: true
+        state: started
+
   handlers:
     - name: restart llama-server
       ansible.builtin.systemd:
@@ -438,5 +477,11 @@
     - name: restart search-service
       ansible.builtin.systemd:
         name: search-service
+        daemon_reload: true
+        state: restarted
+
+    - name: restart weather-service
+      ansible.builtin.systemd:
+        name: weather-service
         daemon_reload: true
         state: restarted
