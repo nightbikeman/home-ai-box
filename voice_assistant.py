@@ -30,6 +30,11 @@ the whole response to be generated AND spoken before anything plays.
 TTS audio is requested as WAV directly (Piper's native format) so
 there's no mp3-decode/re-encode round trip on the Pi before playback.
 
+Logging: what was heard (STT), the full LLM reply, and each sentence
+sent to TTS are all logged via the `logging` module to both stdout
+(captured by journald under systemd) and voice_assistant.log next to
+this script.
+
 Run with:
     export FEDORA_HOST=192.168.x.x   # Fedora box's LAN IP
     python3 voice_assistant.py
@@ -38,6 +43,7 @@ Requires: gpiozero, requests
 """
 
 import json
+import logging
 import os
 import queue
 import re
@@ -50,6 +56,15 @@ FEDORA_HOST = os.environ["FEDORA_HOST"]
 WHISPER_URL = f"http://{FEDORA_HOST}:8083/inference"
 LLM_URL = f"http://{FEDORA_HOST}:8081/v1/chat/completions"
 TTS_URL = f"http://{FEDORA_HOST}:8000/v1/audio/speech"
+
+LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice_assistant.log")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(message)s",
+    handlers=[logging.StreamHandler(), logging.FileHandler(LOG_FILE)],
+)
+logger = logging.getLogger("voice_assistant")
 
 button = Button(23)
 led = LED(25)
@@ -66,9 +81,9 @@ SENTENCE_END_RE = re.compile(r'(?<=[.!?])\s+')
 
 
 def record_audio():
-    print("Press the button to start recording...")
+    logger.info("Press the button to start recording...")
     button.wait_for_press()
-    print("Recording... press again to stop.")
+    logger.info("Recording... press again to stop.")
     led.on()
     proc = subprocess.Popen(["arecord", "-D", "plughw:0,0", "-f", "cd", "-t", "wav", "query.wav"])
 
@@ -78,7 +93,7 @@ def record_audio():
     proc.terminate()
     proc.wait()
     led.off()
-    print("Recording stopped.")
+    logger.info("Recording stopped.")
 
 
 def transcribe():
@@ -140,6 +155,7 @@ def speak(text):
     text = strip_markdown(text)
     if not text:
         return
+    logger.info(f"TTS: {text}")
     play(synthesize(text))
 
 
@@ -189,7 +205,7 @@ def main():
     while True:
         record_audio()
         text = transcribe()
-        print(f"You said: {text}")
+        logger.info(f"You said: {text}")
         conversation.append({"role": "user", "content": text})
 
         led.blink(on_time=0.3, off_time=0.3)
@@ -198,7 +214,7 @@ def main():
         finally:
             led.off()
 
-        print(f"Assistant says: {reply}")
+        logger.info(f"LLM: {reply}")
         conversation.append({"role": "assistant", "content": reply})
 
 
