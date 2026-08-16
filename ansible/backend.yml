@@ -2,7 +2,10 @@
 # Reproduces the whisper.cpp / llama.cpp / openedai-speech (TTS) stack that
 # was set up by hand on the Fedora inference box, as Ansible, so changes to
 # build flags / model / threads can be made by editing this file and
-# re-running it instead of SSHing in and tinkering.
+# re-running it instead of SSHing in and tinkering. Also deploys
+# search-service, a small FastAPI app giving the LLM a web_search tool call
+# (see search_service.py) — the one service here that wasn't part of the
+# original manual setup.
 #
 # Deliberately does NOT touch ollama.service or the open-webui container
 # also running on this box — those are left alone, no tasks here reference
@@ -23,8 +26,8 @@
 #
 # Each service runs as its own dedicated, unprivileged system user (not the
 # shared human login `steve` the manual setup used) — llama-server,
-# whisper-server, and openedai-speech respectively. The build/model
-# directories and, for TTS, the two named Docker volumes are all
+# whisper-server, openedai-speech, and search-service respectively. The
+# build/model directories and, for TTS, the two named Docker volumes are all
 # chowned to match.
 #
 # Rebuilds only happen when the pinned commit actually changes: the build
@@ -84,6 +87,10 @@
       - en_US-libritts_r-medium
     tts_default_voice: en_US-lessac-low
 
+    search_service_user: search-service
+    search_service_dir: /opt/search-service
+    search_port: 8090
+
   tasks:
     - name: Install build dependencies
       ansible.builtin.dnf:
@@ -92,6 +99,7 @@
           - gcc-c++
           - git
           - make
+          - python3-pip
         state: present
 
     - name: Create dedicated per-service system users
@@ -104,6 +112,7 @@
         - "{{ llama_service_user }}"
         - "{{ whisper_service_user }}"
         - "{{ tts_service_user }}"
+        - "{{ search_service_user }}"
 
     # --- llama.cpp -------------------------------------------------------
 
@@ -372,6 +381,47 @@
         group: "{{ tts_gid }}"
         mode: "0644"
 
+    # --- search tool service -------------------------------------------
+
+    - name: Ensure search-service directory exists
+      ansible.builtin.file:
+        path: "{{ search_service_dir }}"
+        state: directory
+        owner: "{{ search_service_user }}"
+        group: "{{ search_service_user }}"
+        mode: "0755"
+
+    - name: Install search-service Python dependencies
+      ansible.builtin.pip:
+        name:
+          - fastapi
+          - "uvicorn[standard]"
+          - ddgs
+        extra_args: --break-system-packages
+
+    - name: Deploy search_service.py
+      ansible.builtin.copy:
+        src: ../search_service.py
+        dest: "{{ search_service_dir }}/search_service.py"
+        owner: "{{ search_service_user }}"
+        group: "{{ search_service_user }}"
+        mode: "0644"
+      notify: restart search-service
+
+    - name: Install search-service systemd unit
+      ansible.builtin.template:
+        src: templates/search-service.service.j2
+        dest: /etc/systemd/system/search-service.service
+        mode: "0644"
+      notify: restart search-service
+
+    - name: Enable and start search-service
+      ansible.builtin.systemd:
+        name: search-service
+        daemon_reload: true
+        enabled: true
+        state: started
+
   handlers:
     - name: restart llama-server
       ansible.builtin.systemd:
@@ -382,5 +432,11 @@
     - name: restart whisper-server
       ansible.builtin.systemd:
         name: whisper-server
+        daemon_reload: true
+        state: restarted
+
+    - name: restart search-service
+      ansible.builtin.systemd:
+        name: search-service
         daemon_reload: true
         state: restarted

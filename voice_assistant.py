@@ -20,6 +20,13 @@ GPU), so the LLM and TTS stages are the slow part of each turn:
     actual reply.
   - openedai-speech (Piper-based, CPU-only) on port 8000 —
     text-to-speech, OpenAI-compatible /v1/audio/speech
+  - search-service (search_service.py, deployed alongside the above)
+    on port 8090 — gives the LLM a web_search tool call for questions
+    about current events / facts that may have changed since its
+    training, via llama-server's OpenAI-compatible tool calling. The
+    small 1.7B model won't reliably use the tool unless told to in the
+    system prompt — it'll happily hallucinate an answer instead of
+    calling it, so don't drop that instruction.
 
 To keep things feeling responsive despite the slow backend, the LLM
 reply is streamed and split into sentences as they arrive; each
@@ -56,6 +63,7 @@ FEDORA_HOST = os.environ["FEDORA_HOST"]
 WHISPER_URL = f"http://{FEDORA_HOST}:8083/inference"
 LLM_URL = f"http://{FEDORA_HOST}:8081/v1/chat/completions"
 TTS_URL = f"http://{FEDORA_HOST}:8000/v1/audio/speech"
+SEARCH_URL = f"http://{FEDORA_HOST}:8090/search"
 
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice_assistant.log")
 
@@ -74,8 +82,30 @@ SYSTEM_PROMPT = (
     "Your name is speaker, you can answer all kinds of questions for me. "
     "You are a voice assistant with no visual display, so never use markdown "
     "formatting like asterisks, bullet points, or headers — respond in plain, "
-    "natural spoken sentences only. /no_think"
+    "natural spoken sentences only. You have access to a web_search tool — use "
+    "it for any question about current events, people currently holding a "
+    "position or office, dates, prices, or other facts that may have changed "
+    "since your training — never answer those from memory. /no_think"
 )
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the web for current, up-to-date information",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "search query"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+]
+
+MAX_TOOL_ROUNDS = 2
 
 SENTENCE_END_RE = re.compile(r'(?<=[.!?])\s+')
 
@@ -104,9 +134,21 @@ def transcribe():
 
 
 def stream_llm_response(messages):
-    """Yield content deltas as the LLM generates them (SSE streaming)."""
-    resp = session.post(LLM_URL, json={"messages": messages, "stream": True}, stream=True)
+    """Stream one LLM turn (SSE), yielding content deltas as they arrive.
+
+    When the generator is exhausted, its StopIteration.value holds any tool
+    call(s) the model requested instead of (or before) a direct answer, as
+    {index: {"id", "name", "arguments"}} — empty if it just answered.
+    Tool-call arguments arrive as fragmented JSON text across many deltas
+    and are reassembled here by index.
+    """
+    resp = session.post(
+        LLM_URL,
+        json={"messages": messages, "stream": True, "tools": TOOLS},
+        stream=True,
+    )
     resp.raise_for_status()
+    tool_calls = {}
     for line in resp.iter_lines():
         if not line:
             continue
@@ -116,9 +158,39 @@ def stream_llm_response(messages):
         data = line[len("data: "):]
         if data == "[DONE]":
             break
-        delta = json.loads(data)["choices"][0]["delta"].get("content")
-        if delta:
-            yield delta
+        delta = json.loads(data)["choices"][0]["delta"]
+        content = delta.get("content")
+        if content:
+            yield content
+        for tc in delta.get("tool_calls") or []:
+            slot = tool_calls.setdefault(tc.get("index", 0), {"id": None, "name": None, "arguments": ""})
+            if tc.get("id"):
+                slot["id"] = tc["id"]
+            fn = tc.get("function") or {}
+            if fn.get("name"):
+                slot["name"] = fn["name"]
+            if fn.get("arguments"):
+                slot["arguments"] += fn["arguments"]
+    return tool_calls
+
+
+def web_search(query):
+    resp = session.get(SEARCH_URL, params={"q": query, "n": 5}, timeout=15)
+    resp.raise_for_status()
+    return json.dumps(resp.json()["results"])
+
+
+def execute_tool(name, arguments_json):
+    try:
+        arguments = json.loads(arguments_json) if arguments_json else {}
+    except json.JSONDecodeError:
+        arguments = {}
+    if name == "web_search":
+        try:
+            return web_search(arguments.get("query", ""))
+        except requests.RequestException as e:
+            return json.dumps({"error": str(e)})
+    return json.dumps({"error": f"unknown tool: {name}"})
 
 
 def strip_markdown(text):
@@ -169,10 +241,11 @@ def speech_worker(sentence_queue):
         sentence_queue.task_done()
 
 
-def stream_and_speak(messages):
-    """Stream the LLM reply, speaking each sentence as soon as it's ready.
+def run_llm_turn(messages):
+    """Stream one LLM turn, speaking content as it arrives.
 
-    Returns the full reply text once generation and speaking are done.
+    Returns (reply_text, tool_calls) — tool_calls is empty if the model
+    produced a direct (already-spoken) answer instead of calling a tool.
     """
     sentence_queue = queue.Queue()
     worker = threading.Thread(target=speech_worker, args=(sentence_queue,), daemon=True)
@@ -180,23 +253,65 @@ def stream_and_speak(messages):
 
     buffer = ""
     reply_parts = []
+    tool_calls = {}
     try:
-        for delta in stream_llm_response(messages):
-            reply_parts.append(delta)
-            buffer += delta
+        gen = stream_llm_response(messages)
+        try:
             while True:
-                match = SENTENCE_END_RE.search(buffer)
-                if not match:
-                    break
-                sentence, buffer = buffer[:match.end()], buffer[match.end():]
-                sentence_queue.put(sentence)
+                delta = next(gen)
+                reply_parts.append(delta)
+                buffer += delta
+                while True:
+                    match = SENTENCE_END_RE.search(buffer)
+                    if not match:
+                        break
+                    sentence, buffer = buffer[:match.end()], buffer[match.end():]
+                    sentence_queue.put(sentence)
+        except StopIteration as stop:
+            tool_calls = stop.value or {}
         if buffer.strip():
             sentence_queue.put(buffer)
     finally:
         sentence_queue.put(None)
         sentence_queue.join()
 
-    return "".join(reply_parts)
+    return "".join(reply_parts), tool_calls
+
+
+def stream_and_speak(messages):
+    """Run the LLM, resolving any web_search tool calls, until it speaks a
+    direct answer (or MAX_TOOL_ROUNDS is exhausted).
+
+    `messages` is mutated in place with any tool-call round trips, so the
+    conversation history reflects what was actually searched. Returns the
+    final reply text for the caller to append as the assistant's turn.
+    """
+    reply = ""
+    for _ in range(MAX_TOOL_ROUNDS):
+        reply, tool_calls = run_llm_turn(messages)
+        if not tool_calls:
+            return reply
+
+        messages.append({
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": tc["id"],
+                    "type": "function",
+                    "function": {"name": tc["name"], "arguments": tc["arguments"]},
+                }
+                for tc in tool_calls.values()
+            ],
+        })
+        for tc in tool_calls.values():
+            logger.info(f"Tool call: {tc['name']}({tc['arguments']})")
+            result = execute_tool(tc["name"], tc["arguments"])
+            logger.info(f"Tool result: {result}")
+            messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
+
+    logger.info("Max tool-call rounds reached without a direct answer.")
+    return reply
 
 
 def main():

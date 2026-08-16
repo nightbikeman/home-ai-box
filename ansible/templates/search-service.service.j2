@@ -1,0 +1,15 @@
+[Unit]
+Description=Web search tool service for the voice assistant's LLM
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{ search_service_dir }}
+ExecStart=/usr/bin/python3 -m uvicorn search_service:app --host 0.0.0.0 --port {{ search_port }}
+Restart=always
+User={{ search_service_user }}
+Group={{ search_service_user }}
+
+[Install]
+WantedBy=multi-user.target

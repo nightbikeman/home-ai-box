@@ -52,10 +52,12 @@ ansible-playbook -i inventory.ini backend.yml
 ```
 
 It builds `llama-server` and `whisper-server` from source (pinned commits, `-march=native`,
-CPU-only — no BLAS/CUDA, this box has no GPU), downloads the pinned GGUF/ggml models, and runs
-openedai-speech (TTS) as a Docker container. All three land at the exact ports/paths
-`voice_assistant.py` already expects, and each runs as its own dedicated unprivileged system user
-(`llama-server`, `whisper-server`, `openedai-speech`) rather than a shared human login. Rebuilding
+CPU-only — no BLAS/CUDA, this box has no GPU), downloads the pinned GGUF/ggml models, runs
+openedai-speech (TTS) as a Docker container, and deploys `search_service.py` (a small FastAPI app
+giving the LLM a web-search tool call — see "Tool calling" below). All four land at the exact
+ports/paths `voice_assistant.py` already expects, and each runs as its own dedicated unprivileged
+system user (`llama-server`, `whisper-server`, `openedai-speech`, `search-service`) rather than a
+shared human login. Rebuilding
 takes several minutes and restarts `llama-server`/`whisper-server`, so the Pi assistant is briefly
 unavailable while it runs — but that only happens when the pinned commit actually changes
 (`creates` guards + git-changed-triggers-rebuild); confirmed idempotent (`changed=0`) on a rerun
@@ -101,7 +103,7 @@ further; it was never the bottleneck.
 
 ## Architecture
 
-The script is a single blocking loop (`main()`) that talks to three independent backend services
+The script is a single blocking loop (`main()`) that talks to four independent backend services
 on a Fedora box on the LAN (address supplied via `FEDORA_HOST`, no service discovery):
 
 - **whisper.cpp** (port 8083) — speech-to-text. Uses the `/inference` endpoint, *not* the
@@ -113,6 +115,36 @@ on a Fedora box on the LAN (address supplied via `FEDORA_HOST`, no service disco
   emits a slow `<think>...</think>` block before the real reply.
 - **openedai-speech** (port 8000) — text-to-speech via the OpenAI-compatible
   `/v1/audio/speech`.
+- **search-service** (port 8090) — `search_service.py`, a small FastAPI app (deployed to the
+  Fedora box, not the Pi) exposing `GET /search?q=...&n=...`, giving the LLM a `web_search` tool
+  call. See "Tool calling" below.
+
+### Tool calling
+
+Qwen3 1.7B supports OpenAI-style tool calling (verified against the actual deployed build), but a
+model this small won't reliably choose to call a tool on its own — it'll confidently hallucinate
+an answer instead (confirmed: asked who the UK PM is, it invented a nonexistent name with
+self-contradictory dates). `SYSTEM_PROMPT` explicitly instructs it to call `web_search` for
+current-events/fact questions rather than answer from memory — don't drop that instruction, tool
+availability alone isn't enough with a model this size.
+
+`stream_llm_response()` sends `tools=TOOLS` on every request and, while streaming, reassembles
+tool-call argument fragments by index (OpenAI streaming tool-calls arrive as many small JSON-text
+deltas, not one chunk — verified against the real SSE output). It yields content deltas as before,
+but now also *returns* any accumulated tool calls via `StopIteration.value` once exhausted (a
+generator can `return` a value that's readable from the `StopIteration` raised when it's driven
+manually with `next()`, which is how `run_llm_turn()` consumes it) — chosen so tool-call fragments
+piggyback on the existing streaming path (preserving the sentence-by-sentence speaking for the
+common non-tool case) instead of falling back to non-streaming requests, which would have
+reintroduced the "wait for the whole reply before speaking anything" latency this project
+specifically moved away from earlier.
+
+`stream_and_speak()` now loops (bounded by `MAX_TOOL_ROUNDS = 2`): if a turn ends in tool calls
+instead of spoken content, it appends the assistant's tool-call message and each tool's result
+(role `"tool"`) to the conversation — mutating the list in place, so the round trip is preserved in
+history — and runs another turn. `execute_tool()` is a single-tool dispatch (`web_search` only for
+now, add more the same way if needed) and every call/result is logged at INFO level specifically so
+the tool-use flow is visible in `voice_assistant.log`, not just the final answer.
 
 Conversation history is a plain in-memory list (`conversation`) that grows for the lifetime of the
 process — there is no persistence or trimming, so very long-running sessions will keep growing the
