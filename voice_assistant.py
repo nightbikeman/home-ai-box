@@ -107,6 +107,20 @@ TOOLS = [
 
 MAX_TOOL_ROUNDS = 2
 
+# Qwen3 1.7B is unreliable about actually calling web_search even with the
+# SYSTEM_PROMPT instruction — confirmed live: "who is the current U.S.
+# president" and "who's the UK's Prime Minister" both skipped the tool call
+# and answered from stale memory, while very similar phrasing elsewhere
+# correctly triggered it. As a deterministic safety net, force the tool call
+# (via tool_choice) when the question matches an obvious current-events
+# pattern, instead of leaving it entirely to the model's judgment. A false
+# positive here just costs one extra search round trip, not correctness.
+FORCE_SEARCH_RE = re.compile(
+    r'\b(current(ly)?|right now|these days|nowadays|latest|today|this year|'
+    r'president|prime minister)\b',
+    re.IGNORECASE,
+)
+
 SENTENCE_END_RE = re.compile(r'(?<=[.!?])\s+')
 
 
@@ -133,7 +147,7 @@ def transcribe():
     return resp.json()["text"]
 
 
-def stream_llm_response(messages):
+def stream_llm_response(messages, tool_choice="auto"):
     """Stream one LLM turn (SSE), yielding content deltas as they arrive.
 
     When the generator is exhausted, its StopIteration.value holds any tool
@@ -144,7 +158,7 @@ def stream_llm_response(messages):
     """
     resp = session.post(
         LLM_URL,
-        json={"messages": messages, "stream": True, "tools": TOOLS},
+        json={"messages": messages, "stream": True, "tools": TOOLS, "tool_choice": tool_choice},
         stream=True,
     )
     resp.raise_for_status()
@@ -241,7 +255,7 @@ def speech_worker(sentence_queue):
         sentence_queue.task_done()
 
 
-def run_llm_turn(messages):
+def run_llm_turn(messages, tool_choice="auto"):
     """Stream one LLM turn, speaking content as it arrives.
 
     Returns (reply_text, tool_calls) — tool_calls is empty if the model
@@ -255,7 +269,7 @@ def run_llm_turn(messages):
     reply_parts = []
     tool_calls = {}
     try:
-        gen = stream_llm_response(messages)
+        gen = stream_llm_response(messages, tool_choice=tool_choice)
         try:
             while True:
                 delta = next(gen)
@@ -286,9 +300,19 @@ def stream_and_speak(messages):
     conversation history reflects what was actually searched. Returns the
     final reply text for the caller to append as the assistant's turn.
     """
+    last_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+    force_search = bool(FORCE_SEARCH_RE.search(last_user))
+    if force_search:
+        logger.info("Forcing web_search tool call (current-events phrasing detected)")
+
     reply = ""
-    for _ in range(MAX_TOOL_ROUNDS):
-        reply, tool_calls = run_llm_turn(messages)
+    for round_num in range(MAX_TOOL_ROUNDS):
+        tool_choice = (
+            {"type": "function", "function": {"name": "web_search"}}
+            if force_search and round_num == 0
+            else "auto"
+        )
+        reply, tool_calls = run_llm_turn(messages, tool_choice=tool_choice)
         if not tool_calls:
             return reply
 

@@ -128,6 +128,22 @@ self-contradictory dates). `SYSTEM_PROMPT` explicitly instructs it to call `web_
 current-events/fact questions rather than answer from memory — don't drop that instruction, tool
 availability alone isn't enough with a model this size.
 
+Even with that instruction, tool-call invocation is inconsistent, not just occasionally wrong —
+confirmed live on the Pi's own log: "who is the current U.S. president" and "who's the UK's Prime
+Minister" both silently skipped the tool and answered from stale memory, while near-identical
+phrasing elsewhere correctly triggered it. Prompting alone isn't reliable enough at this model
+size, so `FORCE_SEARCH_RE` in `voice_assistant.py` is a deterministic backstop: if the latest user
+message matches an obvious current-events pattern (current/right now/latest/today/president/prime
+minister/etc.), `stream_and_speak()` sets `tool_choice` to force the `web_search` function on the
+first round instead of leaving it as `"auto"` (confirmed llama-server honors a forced
+`tool_choice` on this build). A false-positive match just costs one extra search round trip, not
+correctness, so the pattern is intentionally broad rather than narrowly precise. This doesn't fix
+search *result* quality, though — DuckDuckGo's top snippets aren't always clearly dated, and the
+model can still blend a correct search-confirmed name with stale memorized detail (e.g. correctly
+identifying the current US president by name but then adding an incorrect stale term-date) when
+the snippets it got back are ambiguous. That's a search-relevance problem, not a tool-calling one,
+and is still open if it comes up again.
+
 `stream_llm_response()` sends `tools=TOOLS` on every request and, while streaming, reassembles
 tool-call argument fragments by index (OpenAI streaming tool-calls arrive as many small JSON-text
 deltas, not one chunk — verified against the real SSE output). It yields content deltas as before,
