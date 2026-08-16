@@ -24,16 +24,30 @@ logger = logging.getLogger("search-service")
 
 app = FastAPI()
 
+# ddgs sometimes returns a full paragraph as a "snippet" (seen live: ~1700
+# chars from a single result) — with 5 results that easily balloons the
+# LLM's synthesis-round prompt into 1000+ tokens, which measured as the
+# dominant cost in a tool-using turn (~39s of a ~70s total). The fact
+# being asked about is almost always near the start of a snippet anyway,
+# so truncating trades a little completeness for a lot of latency.
+MAX_SNIPPET_CHARS = 200
+
+
+def truncate(text, limit=MAX_SNIPPET_CHARS):
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0] + "..."
+
 
 @app.get("/search")
-def search(q: str = Query(..., min_length=1), n: int = 5):
+def search(q: str = Query(..., min_length=1), n: int = 3):
     logger.info(f"query: {q!r} (n={n})")
     results = []
     with DDGS() as ddgs:
         for r in ddgs.text(q, max_results=n):
             results.append({
                 "title": r.get("title", ""),
-                "snippet": r.get("body", ""),
+                "snippet": truncate(r.get("body", "")),
                 "url": r.get("href", ""),
             })
     logger.info(f"results: {len(results)} found — {[r['title'] for r in results]}")

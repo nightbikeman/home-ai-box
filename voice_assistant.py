@@ -269,7 +269,11 @@ def stream_llm_response(messages, tool_choice="auto", tools=TOOLS):
 
 
 def web_search(query):
-    resp = session.get(SEARCH_URL, params={"q": query, "n": 5}, timeout=15)
+    # n=3: fewer, shorter results keep the synthesis-round prompt small —
+    # measured as the dominant cost in a tool-using turn (~39s of ~70s
+    # total), see search_service.py's MAX_SNIPPET_CHARS for the other half
+    # of this fix.
+    resp = session.get(SEARCH_URL, params={"q": query, "n": 3}, timeout=15)
     resp.raise_for_status()
     return json.dumps(resp.json()["results"])
 
@@ -444,9 +448,20 @@ def run_llm_turn(messages, tool_choice="auto", tools=TOOLS, speak_live=True):
     return reply, tool_calls
 
 
+FORCED_RETRY_LIMIT = 2
+
+# Spoken only if every forced attempt fails to call the matched tool. For a
+# query we specifically know needs a tool (that's *why* it was forced), an
+# unconstrained fallback round previously answered directly from stale
+# memory instead of retrying the search — confirmed live, spoke a wrong
+# answer instead of correcting itself. Saying we don't know is better than
+# confidently repeating a hallucination.
+FALLBACK_UNAVAILABLE_MESSAGE = "Sorry, I'm having trouble looking that up right now."
+
+
 def stream_and_speak(messages):
-    """Run the LLM, resolving any web_search tool calls, until it speaks a
-    direct answer (or MAX_TOOL_ROUNDS is exhausted).
+    """Run the LLM, resolving any tool calls, until it speaks a direct
+    answer (or gives up — see FALLBACK_UNAVAILABLE_MESSAGE).
 
     `messages` is mutated in place with any tool-call round trips, so the
     conversation history reflects what was actually searched. Returns the
@@ -461,42 +476,53 @@ def stream_and_speak(messages):
         # directly anyway, or leaked reasoning, or spiralled into a
         # repeating loop). Restricting `tools` to just this one function
         # AND using tool_choice="required" together was reliable in testing
-        # (4/4) — no ambiguity left for the model to get wrong.
+        # (4/4) — no ambiguity left for the model to get wrong — but still
+        # not 100%, hence FORCED_RETRY_LIMIT below rather than a single try.
         logger.info(f"Forcing a tool call (matched pattern suggests {forced_tool!r})")
 
     reply = ""
-    for round_num in range(MAX_TOOL_ROUNDS):
-        is_forced_round = bool(forced_tool and round_num == 0)
+    forced_retries_left = FORCED_RETRY_LIMIT if forced_tool else 0
+    tool_call_obtained = False
+    for _ in range(MAX_TOOL_ROUNDS):
+        is_forced_round = forced_tool and not tool_call_obtained and forced_retries_left > 0
+        if is_forced_round:
+            forced_retries_left -= 1
         tool_choice = "required" if is_forced_round else "auto"
         tools = [TOOLS_BY_NAME[forced_tool]] if is_forced_round else TOOLS
         reply, tool_calls = run_llm_turn(messages, tool_choice=tool_choice, tools=tools, speak_live=not is_forced_round)
-        if not tool_calls:
-            if is_forced_round:
-                # Forcing didn't produce a tool call, so its (unspoken,
-                # already-discarded) content can't be trusted as a real
-                # answer either — retry this same turn unconstrained rather
-                # than giving up.
-                logger.info("Forced tool call didn't happen — retrying unconstrained")
-                continue
-            return reply
 
-        messages.append({
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": tc["id"],
-                    "type": "function",
-                    "function": {"name": tc["name"], "arguments": tc["arguments"]},
-                }
-                for tc in tool_calls.values()
-            ],
-        })
-        for tc in tool_calls.values():
-            logger.info(f"Tool call: {tc['name']}({tc['arguments']})")
-            result = execute_tool(tc["name"], tc["arguments"])
-            logger.info(f"Tool result: {result}")
-            messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
+        if tool_calls:
+            tool_call_obtained = True
+            messages.append({
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {"name": tc["name"], "arguments": tc["arguments"]},
+                    }
+                    for tc in tool_calls.values()
+                ],
+            })
+            for tc in tool_calls.values():
+                logger.info(f"Tool call: {tc['name']}({tc['arguments']})")
+                result = execute_tool(tc["name"], tc["arguments"])
+                logger.info(f"Tool result: {result}")
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
+            continue
+
+        if not is_forced_round:
+            return reply  # a genuine direct answer, already spoken live
+
+        # Forced round produced no tool call — its (unspoken, discarded)
+        # content can't be trusted as an answer either.
+        if forced_retries_left > 0:
+            logger.info("Forced tool call didn't happen — retrying forced")
+            continue
+        logger.info("Forced tool call failed after retries — giving a fallback response instead of guessing")
+        speak(FALLBACK_UNAVAILABLE_MESSAGE)
+        return FALLBACK_UNAVAILABLE_MESSAGE
 
     logger.info("Max tool-call rounds reached without a direct answer.")
     return reply

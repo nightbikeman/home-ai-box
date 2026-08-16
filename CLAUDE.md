@@ -181,15 +181,39 @@ Two more backstops layered on top, both driven by the same real 25-minute-hang i
   covers those gaps; treat `REPEAT_LIMIT` as a nice-to-have that shortens the *common* case, not a
   complete guarantee.
 
-None of this fully fixes answer *quality*, only reliability/safety. Even with a successful, relevant
-search, the model can still: blend a correct search-confirmed name with stale memorized detail (a
-still-open, older finding); conflate two *different* search-result snippets about different points
-in time into one confused sentence (seen live: correctly named a cycling race's 2026 winner, but
-appended a detail lifted from a different snippet about that same rider's earlier career, worded so
-it read as if both applied to 2026); or just give a technically-not-wrong but unhelpfully generic
-non-answer when it decides (correctly) that no tool call is needed (seen live: asked "where is
-Australia", got continent-and-culture filler with no actual location). These are general small-model
-synthesis/quality limitations, not tool-calling bugs, and are still open.
+A single forced attempt still isn't 100% reliable, so `stream_and_speak()` retries the forced round
+up to `FORCED_RETRY_LIMIT = 2` times total before giving up. Critically, the retries stay *forced*
+(same restricted tool, `tool_choice="required"`) rather than falling back to `"auto"` — an earlier
+version fell back to unconstrained on the first failure, and confirmed live this defeats the whole
+point: for a query specifically identified as needing a tool, an unconstrained round just answered
+wrong from stale memory instead of retrying the search. If every forced attempt fails,
+`FALLBACK_UNAVAILABLE_MESSAGE` ("Sorry, I'm having trouble looking that up right now.") is spoken
+instead — saying we don't know beats confidently repeating a hallucination.
+
+`web_search`'s result count was dropped from 5 to `n=3`, and `search_service.py` now truncates each
+snippet to `MAX_SNIPPET_CHARS = 200`. Measured why this matters: in a real timed run, the
+synthesis-round prompt (system + conversation + tool-call message + tool result) ballooned past a
+thousand tokens because `ddgs` sometimes returns a full paragraph as one "snippet" (~1700 chars from
+a single result seen live), and prompt processing at this box's ~29 tok/s dominated the turn — 39s
+of a 70s total. The fact being asked about is almost always near the start of a snippet anyway, so
+truncating trades a little completeness for a lot of latency.
+
+None of the above fixes answer *quality*, only reliability/safety and latency. Even with a
+successful, relevant search every time, the final synthesis can still be wrong in ways that have
+nothing to do with tool-calling: blend a correct search-confirmed name with stale memorized detail
+(a still-open, older finding); conflate two *different* search-result snippets about different
+points in time into one confused sentence (seen live: correctly named a cycling race's 2026 winner,
+but appended a detail lifted from a different snippet about that same rider's earlier career, worded
+so it read as if both applied to 2026); give a technically-not-wrong but unhelpfully generic
+non-answer when it correctly decides no tool call is needed (seen live: asked "where is Australia",
+got continent-and-culture filler with no actual location); or, worst seen so far, pick the *wrong*
+person's name out of several mentioned across the search results — "who's the UK PM" retested 3x
+with a successful, relevant search every time, and got 3 different answers, two of them wrong (one
+with a nonsensical date, one naming the *previous* office-holder). That last one in particular reads
+like a genuine capability ceiling for this model size on multi-hop "who currently holds X, given a
+noisy multi-document trail of several recent holders" reasoning, not a fixable plumbing bug — a
+bigger/better-instruction-following model is the likely real fix if this needs revisiting, not
+another mechanical patch to this pipeline.
 
 `build_system_prompt()` (not a static constant — called fresh each turn in `main()`, so the date
 stays current) interpolates today's date. This isn't just for "what's the date" questions: without
