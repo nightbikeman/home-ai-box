@@ -1,0 +1,89 @@
+---
+- name: Deploy voice assistant to elm
+  hosts: voice_assistant
+  become: true
+
+  vars:
+    assistant_user: assitant
+    assistant_group: assitant
+    assistant_home: /home/assitant
+    assistant_dir: "{{ assistant_home }}/src/assitant"
+    fedora_host: 192.168.x.x  # override with -e fedora_host=x.x.x.x
+
+  tasks:
+    - name: Create assistant group
+      ansible.builtin.group:
+        name: "{{ assistant_group }}"
+        system: true
+
+    - name: Create assistant user
+      ansible.builtin.user:
+        name: "{{ assistant_user }}"
+        group: "{{ assistant_group }}"
+        groups: gpio,audio
+        append: true
+        home: "{{ assistant_home }}"
+        system: true
+        shell: /usr/sbin/nologin
+
+    - name: Ensure deploy directory exists
+      ansible.builtin.file:
+        path: "{{ assistant_dir }}"
+        state: directory
+        owner: "{{ assistant_user }}"
+        group: "{{ assistant_group }}"
+        mode: "0755"
+
+    - name: Install system packages
+      ansible.builtin.apt:
+        name:
+          - python3-requests
+          - python3-pydub
+          - python3-pip
+          - ffmpeg
+        state: present
+        update_cache: true
+
+    - name: Install gpiozero via pip
+      ansible.builtin.pip:
+        name: gpiozero
+        extra_args: --break-system-packages
+
+    - name: Copy voice_assistant.py
+      ansible.builtin.copy:
+        src: ../voice_assistant.py
+        dest: "{{ assistant_dir }}/voice_assistant.py"
+        owner: "{{ assistant_user }}"
+        group: "{{ assistant_group }}"
+        mode: "0644"
+      notify: restart voice-assistant
+
+    - name: Write FEDORA_HOST environment file
+      ansible.builtin.template:
+        src: templates/voice-assistant.env.j2
+        dest: /etc/voice-assistant.env
+        owner: root
+        group: "{{ assistant_group }}"
+        mode: "0640"
+      notify: restart voice-assistant
+
+    - name: Install systemd unit
+      ansible.builtin.template:
+        src: templates/voice-assistant.service.j2
+        dest: /etc/systemd/system/voice-assistant.service
+        mode: "0644"
+      notify: restart voice-assistant
+
+    - name: Enable and start voice-assistant service
+      ansible.builtin.systemd:
+        name: voice-assistant
+        daemon_reload: true
+        enabled: true
+        state: started
+
+  handlers:
+    - name: restart voice-assistant
+      ansible.builtin.systemd:
+        name: voice-assistant
+        daemon_reload: true
+        state: restarted

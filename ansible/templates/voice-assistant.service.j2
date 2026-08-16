@@ -1,0 +1,17 @@
+[Unit]
+Description=Raspberry Pi voice assistant
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ assistant_user }}
+Group={{ assistant_group }}
+WorkingDirectory={{ assistant_dir }}
+EnvironmentFile=/etc/voice-assistant.env
+ExecStart=/usr/bin/python3 {{ assistant_dir }}/voice_assistant.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
