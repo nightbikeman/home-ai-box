@@ -40,6 +40,40 @@ The playbook creates a dedicated `assitant` system user (in the `gpio` and `audi
 than running as `pi` or root, and writes `FEDORA_HOST` into `/etc/voice-assistant.env`, which the
 systemd unit loads via `EnvironmentFile`.
 
+### Backend stack (`ansible/backend.yml`)
+
+The whisper.cpp/llama.cpp/TTS stack on the Fedora inference box (`llm_backend` group in
+`ansible/inventory.ini`, currently host `fedora` / 192.168.1.109) is *also* Ansible-managed, kept
+in a separate playbook since it's a different host with a different purpose:
+
+```bash
+cd ansible
+ansible-playbook -i inventory.ini backend.yml
+```
+
+It builds `llama-server` and `whisper-server` from source (pinned commits, `-march=native`,
+CPU-only — no BLAS/CUDA, this box has no GPU), downloads the pinned GGUF/ggml models, and runs
+openedai-speech (TTS) as a Docker container. All three land at the exact ports/paths
+`voice_assistant.py` already expects, and each runs as its own dedicated unprivileged system user
+(`llama-server`, `whisper-server`, `openedai-speech`) rather than a shared human login. Rebuilding
+takes several minutes and restarts `llama-server`/`whisper-server`, so the Pi assistant is briefly
+unavailable while it runs — but that only happens when the pinned commit actually changes
+(`creates` guards + git-changed-triggers-rebuild); confirmed idempotent (`changed=0`) on a rerun
+with nothing to do. Swapping the model is decoupled from the build entirely — change
+`llama_model_file`/`llama_model_url` and re-run; it's just a download + unit-template + restart,
+never a recompile.
+
+Passwordless sudo is configured on this box, so no `--ask-become-pass` is needed (unlike when this
+playbook was first written).
+
+The two C++ projects are cloned into `<dir>/repo` (not `<dir>/src`) deliberately — both projects
+have their own top-level `src/` directory in their repo layout, which collided with an `src`-named
+clone destination on whisper.cpp (whose source already lived unpacked directly in `/opt/whisper.cpp`
+from the original manual setup) the first time this playbook ran for real.
+
+Also running on this box: `ollama.service` and an `open-webui` container. Neither is referenced
+anywhere in `backend.yml` — they're intentionally left alone, not part of this project's stack.
+
 ## Architecture
 
 The script is a single blocking loop (`main()`) that talks to three independent backend services

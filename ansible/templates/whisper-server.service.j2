@@ -1,0 +1,12 @@
+[Unit]
+Description=whisper.cpp server
+After=network.target
+
+[Service]
+ExecStart={{ whisper_cpp_dir }}/build/bin/whisper-server -m {{ whisper_cpp_dir }}/models/ggml-{{ whisper_model }}.bin --port {{ whisper_port }} --host 0.0.0.0 -t {{ backend_threads }}
+Restart=always
+User={{ whisper_service_user }}
+Group={{ whisper_service_user }}
+
+[Install]
+WantedBy=multi-user.target

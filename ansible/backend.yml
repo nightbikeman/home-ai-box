@@ -1,0 +1,344 @@
+---
+# Reproduces the whisper.cpp / llama.cpp / openedai-speech (TTS) stack that
+# was set up by hand on the Fedora inference box, as Ansible, so changes to
+# build flags / model / threads can be made by editing this file and
+# re-running it instead of SSHing in and tinkering.
+#
+# Deliberately does NOT touch ollama.service or the open-webui container
+# also running on this box — those are left alone, no tasks here reference
+# them.
+#
+# This box's CPU has no GPU, hence GGML_CUDA/GGML_BLAS are pinned OFF below
+# and -march=native / GGML_NATIVE=ON are used to get the best CPU-only
+# codegen, matching how the existing binaries were actually built (verified
+# via their CMakeCache.txt).
+#
+# Source layout is normalized to <dir>/repo (git checkout) + <dir>/build
+# (cmake build output) for both projects, which differs slightly from how
+# they were originally set up (llama.cpp was originally built out of
+# /home/steve/llama.cpp with only the build/ output copied into
+# /opt/llama.cpp; whisper.cpp's source and build were both directly in
+# /opt/whisper.cpp) but produces the exact same binaries at the exact same
+# ExecStart paths the current systemd units already use.
+#
+# Each service runs as its own dedicated, unprivileged system user (not the
+# shared human login `steve` the manual setup used) — llama-server,
+# whisper-server, and openedai-speech respectively. The build/model
+# directories and, for TTS, the two named Docker volumes are all
+# chowned to match.
+#
+# Rebuilds only happen when the pinned commit actually changes: the build
+# step is guarded by `creates` against the resulting binary, and the source
+# checkout only wipes the build dir (forcing a rebuild) when the git
+# checkout itself reports a change. Changing the model is a separate,
+# decoupled concern — it's just a download + systemd unit template + service
+# restart, never a rebuild.
+#
+# Rebuilding from source takes several minutes and briefly stops
+# llama-server/whisper-server — expect the voice assistant on the Pi to be
+# unavailable for a bit while this runs.
+
+- name: Reproduce whisper.cpp / llama.cpp / TTS stack on the inference box
+  hosts: llm_backend
+  become: true
+
+  vars:
+    backend_threads: 8
+
+    llama_service_user: llama-server
+    llama_cpp_dir: /opt/llama.cpp
+    llama_cpp_repo: https://github.com/ggml-org/llama.cpp
+    llama_cpp_version: ba360efe1f574ebae727aad64112d18ecedca85a
+    # To switch models: change these two and re-run — no rebuild triggered,
+    # just a fresh download (skipped if dest already exists) and a service
+    # restart via the systemd-unit template's notify.
+    llama_model_file: Qwen_Qwen3-1.7B-Q4_K_M.gguf
+    llama_model_url: https://huggingface.co/bartowski/Qwen_Qwen3-1.7B-GGUF/resolve/main/Qwen_Qwen3-1.7B-Q4_K_M.gguf
+    llama_port: 8081
+
+    whisper_service_user: whisper-server
+    whisper_cpp_dir: /opt/whisper.cpp
+    whisper_cpp_repo: https://github.com/ggml-org/whisper.cpp
+    whisper_cpp_version: 592feef04a1802b18cbeffd0fd0eb5d02570c2ec
+    whisper_model: base.en
+    whisper_port: 8083
+
+    tts_service_user: openedai-speech
+    tts_port: 8000
+    openedai_speech_image: ghcr.io/matatonic/openedai-speech-min
+    openedai_volumes:
+      - openedai-voices
+      - openedai-config
+
+  tasks:
+    - name: Install build dependencies
+      ansible.builtin.dnf:
+        name:
+          - cmake
+          - gcc-c++
+          - git
+          - make
+        state: present
+
+    - name: Create dedicated per-service system users
+      ansible.builtin.user:
+        name: "{{ item }}"
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+      loop:
+        - "{{ llama_service_user }}"
+        - "{{ whisper_service_user }}"
+        - "{{ tts_service_user }}"
+
+    # --- llama.cpp -------------------------------------------------------
+
+    - name: Ensure llama.cpp directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ llama_service_user }}"
+        group: "{{ llama_service_user }}"
+        mode: "0755"
+      loop:
+        - "{{ llama_cpp_dir }}"
+        - "{{ llama_cpp_dir }}/models"
+
+    - name: Fix ownership of any pre-existing llama.cpp files
+      ansible.builtin.file:
+        path: "{{ llama_cpp_dir }}"
+        state: directory
+        owner: "{{ llama_service_user }}"
+        group: "{{ llama_service_user }}"
+        recurse: true
+
+    - name: Checkout llama.cpp source at pinned commit
+      become_user: "{{ llama_service_user }}"
+      ansible.builtin.git:
+        repo: "{{ llama_cpp_repo }}"
+        dest: "{{ llama_cpp_dir }}/repo"
+        version: "{{ llama_cpp_version }}"
+      register: llama_git
+
+    - name: Force clean rebuild when llama.cpp source changed
+      ansible.builtin.file:
+        path: "{{ llama_cpp_dir }}/build"
+        state: absent
+      when: llama_git.changed
+
+    - name: Configure llama.cpp build (CPU-only, native arch)
+      become_user: "{{ llama_service_user }}"
+      ansible.builtin.command:
+        cmd: >
+          cmake -S {{ llama_cpp_dir }}/repo -B {{ llama_cpp_dir }}/build
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_FLAGS=-march=native
+          -DCMAKE_CXX_FLAGS=-march=native
+          -DGGML_NATIVE=ON
+          -DGGML_BLAS=OFF
+          -DGGML_CUDA=OFF
+        creates: "{{ llama_cpp_dir }}/build/CMakeCache.txt"
+
+    - name: Build llama-server
+      become_user: "{{ llama_service_user }}"
+      ansible.builtin.command:
+        cmd: cmake --build {{ llama_cpp_dir }}/build --config Release -j{{ backend_threads }}
+        creates: "{{ llama_cpp_dir }}/build/bin/llama-server"
+      notify: restart llama-server
+
+    - name: Download LLM model
+      ansible.builtin.get_url:
+        url: "{{ llama_model_url }}"
+        dest: "{{ llama_cpp_dir }}/models/{{ llama_model_file }}"
+        owner: "{{ llama_service_user }}"
+        group: "{{ llama_service_user }}"
+        timeout: 1800
+      notify: restart llama-server
+
+    - name: Install llama-server systemd unit
+      ansible.builtin.template:
+        src: templates/llama-server.service.j2
+        dest: /etc/systemd/system/llama-server.service
+        mode: "0644"
+      notify: restart llama-server
+
+    - name: Enable and start llama-server
+      ansible.builtin.systemd:
+        name: llama-server
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    - name: Flush handlers so llama-server is fully converged before whisper.cpp
+      ansible.builtin.meta: flush_handlers
+
+    # --- whisper.cpp -------------------------------------------------------
+
+    - name: Ensure whisper.cpp directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ whisper_service_user }}"
+        group: "{{ whisper_service_user }}"
+        mode: "0755"
+      loop:
+        - "{{ whisper_cpp_dir }}"
+        - "{{ whisper_cpp_dir }}/models"
+
+    - name: Fix ownership of any pre-existing whisper.cpp files
+      ansible.builtin.file:
+        path: "{{ whisper_cpp_dir }}"
+        state: directory
+        owner: "{{ whisper_service_user }}"
+        group: "{{ whisper_service_user }}"
+        recurse: true
+
+    - name: Checkout whisper.cpp source at pinned commit
+      become_user: "{{ whisper_service_user }}"
+      ansible.builtin.git:
+        repo: "{{ whisper_cpp_repo }}"
+        dest: "{{ whisper_cpp_dir }}/repo"
+        version: "{{ whisper_cpp_version }}"
+      register: whisper_git
+
+    - name: Force clean rebuild when whisper.cpp source changed
+      ansible.builtin.file:
+        path: "{{ whisper_cpp_dir }}/build"
+        state: absent
+      when: whisper_git.changed
+
+    - name: Configure whisper.cpp build (CPU-only, native arch, server enabled)
+      become_user: "{{ whisper_service_user }}"
+      ansible.builtin.command:
+        cmd: >
+          cmake -S {{ whisper_cpp_dir }}/repo -B {{ whisper_cpp_dir }}/build
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_FLAGS=-march=native
+          -DCMAKE_CXX_FLAGS=-march=native
+          -DGGML_NATIVE=ON
+          -DGGML_BLAS=OFF
+          -DGGML_CUDA=OFF
+          -DWHISPER_BUILD_EXAMPLES=ON
+          -DWHISPER_BUILD_SERVER=ON
+          -DWHISPER_BUILD_TESTS=OFF
+        creates: "{{ whisper_cpp_dir }}/build/CMakeCache.txt"
+
+    - name: Build whisper-server
+      become_user: "{{ whisper_service_user }}"
+      ansible.builtin.command:
+        cmd: cmake --build {{ whisper_cpp_dir }}/build --config Release -j{{ backend_threads }}
+        creates: "{{ whisper_cpp_dir }}/build/bin/whisper-server"
+      notify: restart whisper-server
+
+    - name: Download whisper base.en model
+      ansible.builtin.get_url:
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{{ whisper_model }}.bin"
+        dest: "{{ whisper_cpp_dir }}/models/ggml-{{ whisper_model }}.bin"
+        owner: "{{ whisper_service_user }}"
+        group: "{{ whisper_service_user }}"
+        timeout: 600
+
+    - name: Install whisper-server systemd unit
+      ansible.builtin.template:
+        src: templates/whisper-server.service.j2
+        dest: /etc/systemd/system/whisper-server.service
+        mode: "0644"
+      notify: restart whisper-server
+
+    - name: Enable and start whisper-server
+      ansible.builtin.systemd:
+        name: whisper-server
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    - name: Flush handlers so whisper-server is fully converged before TTS
+      ansible.builtin.meta: flush_handlers
+
+    # --- TTS (openedai-speech, via Docker) ----------------------------------
+
+    - name: Get numeric uid/gid for the openedai-speech service user
+      ansible.builtin.command: "{{ item }}"
+      loop:
+        - "id -u {{ tts_service_user }}"
+        - "id -g {{ tts_service_user }}"
+      register: openedai_ids
+      changed_when: false
+
+    - name: Set TTS uid/gid facts
+      ansible.builtin.set_fact:
+        tts_uid: "{{ openedai_ids.results[0].stdout }}"
+        tts_gid: "{{ openedai_ids.results[1].stdout }}"
+
+    - name: Ensure openedai-speech docker volumes exist
+      ansible.builtin.command: "docker volume create {{ item }}"
+      loop: "{{ openedai_volumes }}"
+      changed_when: false
+
+    - name: Get docker volume mountpoints
+      ansible.builtin.command: >
+        docker volume inspect -f "{{ '{{' }}.Mountpoint{{ '}}' }}" {{ item }}
+      loop: "{{ openedai_volumes }}"
+      register: openedai_volume_paths
+      changed_when: false
+
+    - name: Ensure TTS volume directories are owned by its service user
+      ansible.builtin.file:
+        path: "{{ item.stdout }}"
+        state: directory
+        owner: "{{ tts_uid }}"
+        group: "{{ tts_gid }}"
+        recurse: true
+      loop: "{{ openedai_volume_paths.results }}"
+
+    - name: Pull openedai-speech image
+      ansible.builtin.command: docker pull {{ openedai_speech_image }}
+      changed_when: false
+
+    - name: Inspect target image ID
+      ansible.builtin.command: >
+        docker image inspect -f "{{ '{{' }}.Id{{ '}}' }}" {{ openedai_speech_image }}
+      register: openedai_target_image
+      changed_when: false
+
+    - name: Inspect current openedai-speech container
+      ansible.builtin.command: >
+        docker inspect
+        -f "{{ '{{' }}.Image{{ '}}' }}|{{ '{{' }}.HostConfig.RestartPolicy.Name{{ '}}' }}|{{ '{{' }}.Config.User{{ '}}' }}"
+        openedai-speech
+      register: openedai_current
+      changed_when: false
+      failed_when: false
+
+    - name: Replace openedai-speech container if missing or out of date
+      vars:
+        desired_state: "{{ openedai_target_image.stdout }}|unless-stopped|{{ tts_uid }}:{{ tts_gid }}"
+      when: openedai_current.rc != 0 or openedai_current.stdout != desired_state
+      block:
+        - name: Remove existing openedai-speech container
+          ansible.builtin.command: docker rm -f openedai-speech
+          when: openedai_current.rc == 0
+
+        - name: Run openedai-speech container
+          ansible.builtin.command: >
+            docker run -d
+            -p {{ tts_port }}:8000
+            -v openedai-voices:/app/voices
+            -v openedai-config:/app/config
+            --user {{ tts_uid }}:{{ tts_gid }}
+            --name openedai-speech
+            --restart unless-stopped
+            {{ openedai_speech_image }}
+
+  handlers:
+    - name: restart llama-server
+      ansible.builtin.systemd:
+        name: llama-server
+        daemon_reload: true
+        state: restarted
+
+    - name: restart whisper-server
+      ansible.builtin.systemd:
+        name: whisper-server
+        daemon_reload: true
+        state: restarted

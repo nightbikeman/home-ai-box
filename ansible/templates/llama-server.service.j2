@@ -1,0 +1,12 @@
+[Unit]
+Description=llama.cpp server
+After=network.target
+
+[Service]
+ExecStart={{ llama_cpp_dir }}/build/bin/llama-server -m {{ llama_cpp_dir }}/models/{{ llama_model_file }} -t {{ backend_threads }} -c 4096 --host 0.0.0.0 --port {{ llama_port }}
+Restart=always
+User={{ llama_service_user }}
+Group={{ llama_service_user }}
+
+[Install]
+WantedBy=multi-user.target
