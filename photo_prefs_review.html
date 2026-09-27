@@ -1,0 +1,332 @@
+<!doctype html>
+<!--
+  Local dev tool for reviewing and adjusting photo_slideshow's per-photo
+  preferences (rotation override + hidden flag), stored in
+  photo-prefs-service (port 8098) — see PHOTO_PREFS_SERVICE_SPEC.md.
+  Deployed by ansible/backend.yml alongside face_review.html/
+  services_playground.html on the playground static server, so it can fetch
+  photo bytes same-origin from the ./photos symlink, same as those pages.
+
+  One GET /prefs call populates two paginated galleries (PAGE_SIZE photos
+  per page, big enough thumbnails to actually recognize the photo — no
+  typing a path to find anything): hidden photos and photos with a rotation
+  override. orientation-service's "already asked" bookkeeping flag isn't a
+  user-facing decision, so it isn't surfaced here. Every card is a full mini
+  editor regardless of which gallery it's in (both a rotation picker and a
+  hide toggle) — a card doesn't move to the other gallery mid-session when
+  you change the field that put it there; reload to see the split refresh.
+  Each card previews the photo with its current rotation applied via a CSS
+  transform (photo_prefs_service's rotation_degrees is already "clockwise
+  degrees to display upright", matching CSS rotate()'s clockwise-positive
+  convention directly — no sign flip needed, unlike orientation-service's
+  raw CCW-relative-to-upright output).
+
+  Only the current page's <img> elements exist in the DOM at once (not
+  loading="lazy" over everything) — with up to ~1000+ hidden/rotated photos
+  in a real library, rendering just PAGE_SIZE real photo fetches per page
+  keeps this responsive on a Pi-adjacent LAN, not just deferred.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>photo prefs review</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; max-width: 1200px; margin: 2rem auto; padding: 0 1rem; line-height: 1.4; }
+  h1 { font-size: 1.3rem; }
+  h2 { font-size: 1.05rem; margin-top: 1.5rem; display: flex; align-items: center; gap: 0.5rem; }
+  nav a { font-size: 0.9rem; margin-right: 1rem; }
+  .row { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin: 0.5rem 0; }
+  input[type=text] { flex: 1; min-width: 200px; padding: 0.4rem; font: inherit; }
+  button { padding: 0.4rem 0.8rem; font: inherit; cursor: pointer; }
+  button.secondary { background: none; }
+  button:disabled { cursor: default; opacity: 0.5; }
+  #status { min-height: 1.4em; font-weight: 600; }
+  #status.error { color: #d32f2f; }
+  .hint { font-size: 0.85rem; opacity: 0.75; }
+  .count-badge { font-size: 0.8rem; opacity: 0.7; font-weight: normal; }
+
+  .pager { display: flex; align-items: center; gap: 0.6rem; margin: 0.5rem 0; }
+  .pager .page-label { font-size: 0.9rem; opacity: 0.85; min-width: 8em; text-align: center; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 1rem; margin-top: 0.75rem; }
+  .card { border: 1px solid rgba(128,128,128,0.3); border-radius: 8px; padding: 0.5rem; }
+  .card.hidden-flag { border-color: #d32f2f; }
+  .card img { max-width: 100%; height: 220px; object-fit: contain; display: block; margin: 0 auto; background: rgba(128,128,128,0.08); border-radius: 4px; }
+  .card .path { font-size: 0.72rem; opacity: 0.75; word-break: break-all; margin: 0.4rem 0; max-height: 3em; overflow: hidden; }
+  .card .controls { display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.4rem; }
+  .card .controls button { padding: 0.25rem 0.5rem; font-size: 0.8rem; }
+  .card .controls button.active { background: #2979ff; color: #fff; }
+  .card .controls button.hide-btn.active { background: #d32f2f; }
+  .empty { opacity: 0.7; font-size: 0.9rem; padding: 1rem 0; }
+</style>
+</head>
+<body>
+<h1>photo prefs review</h1>
+<nav>
+  <a href="index.html">&larr; services playground</a>
+  <a href="face_review.html">face review &rarr;</a>
+</nav>
+
+<div class="row">
+  <label for="prefsUrl">photo-prefs-service URL:</label>
+  <input type="text" id="prefsUrl" value="http://192.168.1.109:8098">
+</div>
+<div class="row">
+  <button id="loadBtn">Load</button>
+  <span id="status"></span>
+</div>
+
+<h2>Hidden photos <span class="count-badge" id="hiddenCount"></span></h2>
+<div class="pager" data-gallery="hidden">
+  <button class="secondary prev-btn">&larr; Prev</button>
+  <span class="page-label"></span>
+  <button class="secondary next-btn">Next &rarr;</button>
+</div>
+<div class="row">
+  <input type="text" id="hiddenFilter" placeholder="optional: filter by path…">
+</div>
+<div class="grid" id="hiddenGrid"></div>
+<p class="empty" id="hiddenEmpty" style="display:none">No hidden photos.</p>
+<div class="pager" data-gallery="hidden">
+  <button class="secondary prev-btn">&larr; Prev</button>
+  <span class="page-label"></span>
+  <button class="secondary next-btn">Next &rarr;</button>
+</div>
+
+<h2>Rotation overrides <span class="count-badge" id="rotationCount"></span></h2>
+<div class="pager" data-gallery="rotation">
+  <button class="secondary prev-btn">&larr; Prev</button>
+  <span class="page-label"></span>
+  <button class="secondary next-btn">Next &rarr;</button>
+</div>
+<div class="row">
+  <input type="text" id="rotationFilter" placeholder="optional: filter by path…">
+</div>
+<div class="grid" id="rotationGrid"></div>
+<p class="empty" id="rotationEmpty" style="display:none">No rotation overrides.</p>
+<div class="pager" data-gallery="rotation">
+  <button class="secondary prev-btn">&larr; Prev</button>
+  <span class="page-label"></span>
+  <button class="secondary next-btn">Next &rarr;</button>
+</div>
+
+<script>
+const PAGE_SIZE = 32;
+const ROTATIONS = [0, 90, 180, 270];
+
+const prefsUrlInput = document.getElementById('prefsUrl');
+const loadBtn = document.getElementById('loadBtn');
+const statusEl = document.getElementById('status');
+
+function prefsBase() { return prefsUrlInput.value.trim().replace(/\/$/, ''); }
+
+function setStatus(text, isError = false) {
+  statusEl.textContent = text;
+  statusEl.classList.toggle('error', isError);
+}
+
+// A relative_path can contain subdirectories and arbitrary filename
+// characters (spaces, unicode, '#', '?') — encode each segment but keep
+// the '/' separators intact. Same helper as face_review.html — duplicated
+// by hand rather than shared, per this repo's per-file independence
+// convention.
+function encodePhotoPath(relativePath) {
+  return relativePath.split('/').map(encodeURIComponent).join('/');
+}
+
+async function patchOnePref(path, patch) {
+  const resp = await fetch(`${prefsBase()}/prefs/${encodePhotoPath(path)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
+  return resp.json();
+}
+
+function applyStateToCard(card, state) {
+  const img = card.querySelector('img');
+  img.style.transform = `rotate(${state.rotation_degrees || 0}deg)`;
+
+  for (const btn of card.querySelectorAll('.rot-btn')) {
+    btn.classList.toggle('active', Number(btn.dataset.deg) === state.rotation_degrees);
+  }
+  const clearBtn = card.querySelector('.clear-btn');
+  clearBtn.classList.toggle('active', state.rotation_degrees === null || state.rotation_degrees === undefined);
+
+  const hideBtn = card.querySelector('.hide-btn');
+  hideBtn.textContent = state.hidden ? 'Unhide' : 'Hide';
+  hideBtn.classList.toggle('active', !!state.hidden);
+  card.classList.toggle('hidden-flag', !!state.hidden);
+}
+
+function makeCard(path, initialState) {
+  const card = document.createElement('div');
+  card.className = 'card';
+  card.dataset.path = path;
+
+  const img = document.createElement('img');
+  img.src = 'photos/' + encodePhotoPath(path);
+  img.alt = path;
+  card.appendChild(img);
+
+  const pathEl = document.createElement('div');
+  pathEl.className = 'path';
+  pathEl.textContent = path;
+  card.appendChild(pathEl);
+
+  const controls = document.createElement('div');
+  controls.className = 'controls';
+
+  for (const deg of ROTATIONS) {
+    const btn = document.createElement('button');
+    btn.className = 'rot-btn';
+    btn.dataset.deg = deg;
+    btn.textContent = deg + '°';
+    btn.onclick = () => runPatch(path, card, { rotation_degrees: deg });
+    controls.appendChild(btn);
+  }
+  const clearBtn = document.createElement('button');
+  clearBtn.className = 'secondary clear-btn';
+  clearBtn.textContent = 'no override';
+  clearBtn.onclick = () => runPatch(path, card, { rotation_degrees: null });
+  controls.appendChild(clearBtn);
+
+  const hideBtn = document.createElement('button');
+  hideBtn.className = 'secondary hide-btn';
+  hideBtn.onclick = () => runPatch(path, card, { hidden: !card._hidden });
+  controls.appendChild(hideBtn);
+
+  card.appendChild(controls);
+  applyStateToCard(card, initialState);
+  card._hidden = !!initialState.hidden;
+  return card;
+}
+
+async function runPatch(path, card, patch) {
+  const buttons = card.querySelectorAll('button');
+  buttons.forEach((b) => (b.disabled = true));
+  setStatus('Saving…');
+  try {
+    const state = await patchOnePref(path, patch);
+    card._hidden = !!state.hidden;
+    applyStateToCard(card, state);
+    setStatus('Saved.');
+  } catch (err) {
+    setStatus(`Error saving ${path}: ${err.message}`, true);
+  } finally {
+    buttons.forEach((b) => (b.disabled = false));
+  }
+}
+
+// One instance of this manages one gallery's data, filtering, paging and
+// rendering — used identically for the hidden and rotation-overrides
+// sections below, just with different DOM ids and a different "state for
+// this path" mapper.
+// `galleryName` matches each `.pager[data-gallery]` instance for this
+// gallery — there are two (top and bottom of the grid), kept in sync: both
+// navigate the same page state and both re-render on every change.
+function makeGallery({ galleryName, gridEl, emptyEl, countEl, filterEl, stateForPath }) {
+  const pagers = document.querySelectorAll(`.pager[data-gallery="${galleryName}"]`);
+  const prevBtns = [...pagers].map((p) => p.querySelector('.prev-btn'));
+  const nextBtns = [...pagers].map((p) => p.querySelector('.next-btn'));
+  const pageLabelEls = [...pagers].map((p) => p.querySelector('.page-label'));
+
+  let items = []; // [path, ...] — full, unfiltered
+  let page = 0;
+
+  function filteredItems() {
+    const q = filterEl.value.trim().toLowerCase();
+    return q ? items.filter((p) => p.toLowerCase().includes(q)) : items;
+  }
+
+  function render() {
+    const filtered = filteredItems();
+    const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+    page = Math.min(page, pageCount - 1);
+    const start = page * PAGE_SIZE;
+    const pageItems = filtered.slice(start, start + PAGE_SIZE);
+
+    gridEl.innerHTML = '';
+    for (const path of pageItems) {
+      gridEl.appendChild(makeCard(path, stateForPath(path)));
+    }
+    emptyEl.style.display = filtered.length ? 'none' : 'block';
+    const labelText = filtered.length ? `Page ${page + 1} of ${pageCount} (${filtered.length})` : '';
+    for (const el of pageLabelEls) el.textContent = labelText;
+    for (const b of prevBtns) b.disabled = page <= 0;
+    for (const b of nextBtns) b.disabled = page >= pageCount - 1;
+  }
+
+  function goToPage(delta) {
+    page += delta;
+    render();
+    window.scrollTo({ top: gridEl.offsetTop - 80, behavior: 'smooth' });
+  }
+
+  filterEl.addEventListener('input', () => { page = 0; render(); });
+  for (const b of prevBtns) b.addEventListener('click', () => goToPage(-1));
+  for (const b of nextBtns) b.addEventListener('click', () => goToPage(1));
+
+  return {
+    setItems(newItems) {
+      items = newItems;
+      page = 0;
+      countEl.textContent = `(${items.length})`;
+      filterEl.value = '';
+      render();
+    },
+  };
+}
+
+let latestPrefs = null; // {rotations, hidden, oriented} from the last successful load
+
+const hiddenGallery = makeGallery({
+  galleryName: 'hidden',
+  gridEl: document.getElementById('hiddenGrid'),
+  emptyEl: document.getElementById('hiddenEmpty'),
+  countEl: document.getElementById('hiddenCount'),
+  filterEl: document.getElementById('hiddenFilter'),
+  stateForPath: (path) => ({
+    rotation_degrees: Object.prototype.hasOwnProperty.call(latestPrefs.rotations, path) ? latestPrefs.rotations[path] : null,
+    hidden: true,
+  }),
+});
+
+const rotationGallery = makeGallery({
+  galleryName: 'rotation',
+  gridEl: document.getElementById('rotationGrid'),
+  emptyEl: document.getElementById('rotationEmpty'),
+  countEl: document.getElementById('rotationCount'),
+  filterEl: document.getElementById('rotationFilter'),
+  stateForPath: (path) => ({
+    rotation_degrees: latestPrefs.rotations[path],
+    hidden: latestPrefs.hidden.includes(path),
+  }),
+});
+
+loadBtn.addEventListener('click', async () => {
+  loadBtn.disabled = true;
+  setStatus('Loading…');
+  try {
+    const resp = await fetch(prefsBase() + '/prefs');
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
+    latestPrefs = await resp.json();
+
+    hiddenGallery.setItems(latestPrefs.hidden);
+    rotationGallery.setItems(Object.keys(latestPrefs.rotations));
+
+    setStatus(`Loaded ${latestPrefs.hidden.length} hidden, ${Object.keys(latestPrefs.rotations).length} rotation override(s).`);
+  } catch (err) {
+    setStatus('Error: ' + err.message, true);
+  } finally {
+    loadBtn.disabled = false;
+  }
+});
+
+loadBtn.click();
+</script>
+</body>
+</html>

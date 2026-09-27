@@ -979,6 +979,17 @@
         mode: "0644"
       notify: restart playground
 
+    # Reviews/adjusts photo-prefs-service's hidden/rotation state — reuses
+    # the ./photos symlink above the same way face_review.html does.
+    - name: Deploy photo_prefs_review.html
+      ansible.builtin.copy:
+        src: ../photo_prefs_review.html
+        dest: "{{ playground_dir }}/photo_prefs_review.html"
+        owner: "{{ playground_service_user }}"
+        group: "{{ playground_service_user }}"
+        mode: "0644"
+      notify: restart playground
+
     - name: Install playground systemd unit
       ansible.builtin.template:
         src: templates/playground.service.j2
