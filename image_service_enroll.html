@@ -1,0 +1,388 @@
+<!doctype html>
+<!--
+  Local dev tool for enrolling known faces with image_service.py's /enroll
+  endpoint — not deployed anywhere, just open this file directly in a
+  browser (or serve it with `python3 -m http.server`) on the same LAN as
+  the Fedora box. Companion to image_service_test.html.
+
+  /enroll requires exactly one detected face per submitted photo, so this
+  page lets you drag-select a crop around just one person before adding a
+  photo to the batch — needed for any photo with more than one face in it.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>image-service enroll</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: system-ui, sans-serif;
+    max-width: 900px;
+    margin: 2rem auto;
+    padding: 0 1rem;
+    line-height: 1.4;
+  }
+  h1 { font-size: 1.3rem; }
+  h2 { font-size: 1.05rem; margin-top: 2rem; }
+  nav a { font-size: 0.9rem; }
+  .row { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin: 0.5rem 0; }
+  input[type=text] { flex: 1; min-width: 220px; padding: 0.4rem; font: inherit; }
+  button { padding: 0.5rem 1rem; font: inherit; cursor: pointer; }
+  button.secondary { background: none; }
+  button:disabled { cursor: default; opacity: 0.5; }
+  #dropzone {
+    border: 2px dashed #888;
+    border-radius: 8px;
+    padding: 1.5rem;
+    text-align: center;
+    color: #888;
+    margin: 0.75rem 0;
+  }
+  #dropzone.drag { border-color: #2979ff; color: #2979ff; }
+  #status { min-height: 1.4em; font-weight: 600; }
+  #status.error { color: #d32f2f; }
+  .hint { font-size: 0.85rem; opacity: 0.75; }
+  #editorCanvas {
+    max-width: 100%;
+    border: 1px solid #ccc;
+    touch-action: none;
+    cursor: crosshair;
+    display: block;
+    margin-top: 0.5rem;
+  }
+  #stagedList { display: flex; flex-wrap: wrap; gap: 0.6rem; margin: 0.75rem 0; }
+  .thumb { position: relative; }
+  .thumb img { width: 80px; height: 80px; object-fit: cover; border-radius: 4px; display: block; border: 1px solid #ccc; }
+  .thumb button {
+    position: absolute; top: -8px; right: -8px;
+    width: 22px; height: 22px; padding: 0;
+    border-radius: 50%; border: none;
+    background: #d32f2f; color: #fff; line-height: 1;
+    font-size: 14px;
+  }
+  ul#enrollmentsList { list-style: none; padding: 0; }
+  ul#enrollmentsList li {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 0.4rem 0.2rem; border-bottom: 1px solid rgba(128,128,128,0.25);
+  }
+  ul#enrollmentsList li.empty { color: #888; border-bottom: none; }
+  ul#enrollmentsList button { padding: 0.25rem 0.6rem; font-size: 0.85rem; }
+</style>
+</head>
+<body>
+<h1>image-service enroll</h1>
+<nav><a href="image_service_test.html">&larr; back to detection test</a></nav>
+
+<div class="row">
+  <label for="serviceUrl">Service URL:</label>
+  <input type="text" id="serviceUrl" value="http://192.168.1.109:8092">
+</div>
+
+<h2>Known people</h2>
+<div class="row"><button id="refreshBtn" class="secondary">Refresh</button></div>
+<ul id="enrollmentsList"></ul>
+
+<h2>Enroll someone</h2>
+<p class="hint">
+  Enrolling several photos per person (3&ndash;5, with different angles,
+  lighting, or expressions) generally improves recognition: a live photo is
+  matched against every stored photo for that person and the best match
+  wins, so more variety means a better chance a future photo lands close to
+  one of them. One good, clear photo still works — it's just less robust to
+  bad lighting or an odd angle later.
+</p>
+
+<div class="row">
+  <label for="nameInput">Name:</label>
+  <input type="text" id="nameInput" placeholder="e.g. Steve">
+</div>
+
+<div id="dropzone">Drop photos here, or click to add (you can add several at once)</div>
+<input type="file" id="fileInput" accept="image/*" multiple style="display:none">
+
+<div id="editorSection" style="display:none">
+  <p id="pendingInfo" class="hint"></p>
+  <canvas id="editorCanvas"></canvas>
+  <div class="row">
+    <button id="addCropBtn">Add to enrollment</button>
+    <button id="clearSelectionBtn" class="secondary">Clear selection</button>
+    <button id="skipBtn" class="secondary">Skip this photo</button>
+  </div>
+  <p class="hint">
+    If the photo has more than one face in it, drag on it to select just
+    the one you're enrolling &mdash; the service rejects a photo with zero
+    or multiple detected faces as ambiguous. Leave unselected to use the
+    whole photo as-is.
+  </p>
+</div>
+
+<div id="stagedList"></div>
+<div class="row">
+  <button id="enrollBtn" disabled>Enroll</button>
+  <span id="status"></span>
+</div>
+
+<script>
+const serviceUrlInput = document.getElementById('serviceUrl');
+const nameInput = document.getElementById('nameInput');
+const dropzone = document.getElementById('dropzone');
+const fileInput = document.getElementById('fileInput');
+const editorSection = document.getElementById('editorSection');
+const pendingInfo = document.getElementById('pendingInfo');
+const editorCanvas = document.getElementById('editorCanvas');
+const editorCtx = editorCanvas.getContext('2d');
+const addCropBtn = document.getElementById('addCropBtn');
+const clearSelectionBtn = document.getElementById('clearSelectionBtn');
+const skipBtn = document.getElementById('skipBtn');
+const stagedList = document.getElementById('stagedList');
+const enrollBtn = document.getElementById('enrollBtn');
+const statusEl = document.getElementById('status');
+const enrollmentsList = document.getElementById('enrollmentsList');
+const refreshBtn = document.getElementById('refreshBtn');
+
+let pending = [];       // File objects still waiting to be cropped/added
+let currentImg = null;  // Image for pending[0], full natural resolution
+let displayScale = 1;
+let selection = null;   // {x,y,w,h} in canvas display-pixel space
+let dragging = false;
+let dragStart = null;
+let staged = [];        // [{blob, filename, previewUrl}, ...] ready to submit
+
+function setStatus(text, isError = false) {
+  statusEl.textContent = text;
+  statusEl.classList.toggle('error', isError);
+}
+
+function serviceBase() {
+  return serviceUrlInput.value.trim().replace(/\/$/, '');
+}
+
+function escapeHtml(s) {
+  const div = document.createElement('div');
+  div.textContent = s;
+  return div.innerHTML;
+}
+
+// --- adding photos --------------------------------------------------------
+
+dropzone.addEventListener('click', () => fileInput.click());
+dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('drag'); });
+dropzone.addEventListener('dragleave', () => dropzone.classList.remove('drag'));
+dropzone.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dropzone.classList.remove('drag');
+  if (e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
+});
+fileInput.addEventListener('change', () => {
+  if (fileInput.files.length) addFiles(fileInput.files);
+  fileInput.value = '';
+});
+
+function addFiles(fileList) {
+  const wasEmpty = pending.length === 0 && !currentImg;
+  for (const f of fileList) pending.push(f);
+  if (wasEmpty) loadNextPending();
+  else updatePendingInfo();
+}
+
+// --- editor: crop selection ------------------------------------------------
+
+function loadNextPending() {
+  selection = null;
+  if (pending.length === 0) {
+    currentImg = null;
+    editorSection.style.display = 'none';
+    return;
+  }
+  editorSection.style.display = 'block';
+  const file = pending[0];
+  const img = new Image();
+  img.onload = () => {
+    currentImg = img;
+    const maxW = 700;
+    displayScale = Math.min(1, maxW / img.naturalWidth);
+    editorCanvas.width = Math.round(img.naturalWidth * displayScale);
+    editorCanvas.height = Math.round(img.naturalHeight * displayScale);
+    redrawEditor();
+    updatePendingInfo();
+  };
+  img.src = URL.createObjectURL(file);
+}
+
+function updatePendingInfo() {
+  pendingInfo.textContent = pending.length
+    ? `Editing "${pending[0].name}"${pending.length > 1 ? ` — ${pending.length - 1} more waiting` : ''}`
+    : '';
+}
+
+function redrawEditor() {
+  editorCtx.clearRect(0, 0, editorCanvas.width, editorCanvas.height);
+  editorCtx.drawImage(currentImg, 0, 0, editorCanvas.width, editorCanvas.height);
+  if (selection && selection.w > 2 && selection.h > 2) {
+    editorCtx.strokeStyle = '#2979ff';
+    editorCtx.lineWidth = 2;
+    editorCtx.strokeRect(selection.x, selection.y, selection.w, selection.h);
+    editorCtx.fillStyle = 'rgba(41,121,255,0.15)';
+    editorCtx.fillRect(selection.x, selection.y, selection.w, selection.h);
+  }
+}
+
+editorCanvas.addEventListener('pointerdown', (e) => {
+  editorCanvas.setPointerCapture(e.pointerId);
+  const rect = editorCanvas.getBoundingClientRect();
+  dragStart = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  dragging = true;
+  selection = { x: dragStart.x, y: dragStart.y, w: 0, h: 0 };
+});
+editorCanvas.addEventListener('pointermove', (e) => {
+  if (!dragging) return;
+  const rect = editorCanvas.getBoundingClientRect();
+  const x = Math.max(0, Math.min(editorCanvas.width, e.clientX - rect.left));
+  const y = Math.max(0, Math.min(editorCanvas.height, e.clientY - rect.top));
+  selection = {
+    x: Math.min(dragStart.x, x),
+    y: Math.min(dragStart.y, y),
+    w: Math.abs(x - dragStart.x),
+    h: Math.abs(y - dragStart.y),
+  };
+  redrawEditor();
+});
+editorCanvas.addEventListener('pointerup', () => { dragging = false; });
+
+clearSelectionBtn.addEventListener('click', () => { selection = null; redrawEditor(); });
+
+skipBtn.addEventListener('click', () => {
+  pending.shift();
+  loadNextPending();
+});
+
+addCropBtn.addEventListener('click', () => {
+  if (!currentImg) return;
+  let sx, sy, sw, sh;
+  if (selection && selection.w > 5 && selection.h > 5) {
+    sx = selection.x / displayScale;
+    sy = selection.y / displayScale;
+    sw = selection.w / displayScale;
+    sh = selection.h / displayScale;
+  } else {
+    sx = 0; sy = 0; sw = currentImg.naturalWidth; sh = currentImg.naturalHeight;
+  }
+  const cropCanvas = document.createElement('canvas');
+  cropCanvas.width = Math.round(sw);
+  cropCanvas.height = Math.round(sh);
+  cropCanvas.getContext('2d').drawImage(currentImg, sx, sy, sw, sh, 0, 0, cropCanvas.width, cropCanvas.height);
+  cropCanvas.toBlob((blob) => {
+    staged.push({ blob, filename: pending[0].name, previewUrl: URL.createObjectURL(blob) });
+    pending.shift();
+    renderStaged();
+    loadNextPending();
+  }, 'image/jpeg', 0.92);
+});
+
+// --- staged list -------------------------------------------------------
+
+function renderStaged() {
+  stagedList.innerHTML = '';
+  staged.forEach((item, i) => {
+    const div = document.createElement('div');
+    div.className = 'thumb';
+    const img = document.createElement('img');
+    img.src = item.previewUrl;
+    const removeBtn = document.createElement('button');
+    removeBtn.textContent = '×';
+    removeBtn.title = 'Remove';
+    removeBtn.onclick = () => {
+      URL.revokeObjectURL(item.previewUrl);
+      staged.splice(i, 1);
+      renderStaged();
+    };
+    div.appendChild(img);
+    div.appendChild(removeBtn);
+    stagedList.appendChild(div);
+  });
+  enrollBtn.disabled = staged.length === 0;
+  enrollBtn.textContent = staged.length ? `Enroll ${staged.length} photo${staged.length === 1 ? '' : 's'}` : 'Enroll';
+}
+
+// --- submit --------------------------------------------------------------
+
+enrollBtn.addEventListener('click', async () => {
+  const name = nameInput.value.trim();
+  if (!name) { setStatus('Enter a name first.', true); return; }
+  if (staged.length === 0) return;
+
+  const form = new FormData();
+  form.append('name', name);
+  staged.forEach((item) => form.append('images', item.blob, item.filename));
+
+  enrollBtn.disabled = true;
+  setStatus('Enrolling…');
+  try {
+    const resp = await fetch(serviceBase() + '/enroll', { method: 'POST', body: form });
+    const text = await resp.text();
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${text}`);
+    const data = JSON.parse(text);
+    setStatus(`Enrolled "${data.name}": +${data.embeddings_added} photo(s), ${data.embeddings_total} total.`);
+    staged.forEach((item) => URL.revokeObjectURL(item.previewUrl));
+    staged = [];
+    renderStaged();
+    loadEnrollments();
+  } catch (err) {
+    // A rejected photo (0 or >1 faces) fails the whole batch atomically —
+    // nothing gets saved. The error names the offending file so you know
+    // which staged thumbnail to fix (recrop or remove) before retrying.
+    setStatus('Error: ' + err.message, true);
+  } finally {
+    enrollBtn.disabled = staged.length === 0;
+  }
+});
+
+// --- enrollments list ------------------------------------------------------
+
+async function loadEnrollments() {
+  try {
+    const resp = await fetch(serviceBase() + '/enrollments');
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    enrollmentsList.innerHTML = '';
+    // "_ignored" is a reserved sentinel name face_review.html enrolls
+    // "skipped" faces under (see its file-level comment) so they're
+    // permanently recognized rather than a real person — hide it here too.
+    const people = data.people.filter((p) => p.name !== '_ignored');
+    if (people.length === 0) {
+      enrollmentsList.innerHTML = '<li class="empty">No one enrolled yet.</li>';
+      return;
+    }
+    for (const p of people) {
+      const li = document.createElement('li');
+      const label = document.createElement('span');
+      label.innerHTML = `${escapeHtml(p.name)} <span class="hint">(${p.embeddings} photo${p.embeddings === 1 ? '' : 's'})</span>`;
+      const delBtn = document.createElement('button');
+      delBtn.textContent = 'Delete';
+      delBtn.onclick = () => deleteEnrollment(p.name);
+      li.appendChild(label);
+      li.appendChild(delBtn);
+      enrollmentsList.appendChild(li);
+    }
+  } catch (err) {
+    enrollmentsList.innerHTML = `<li class="empty">Couldn't load enrollments: ${escapeHtml(err.message)}</li>`;
+  }
+}
+
+async function deleteEnrollment(name) {
+  if (!confirm(`Delete all enrolled photos for "${name}"?`)) return;
+  try {
+    const resp = await fetch(serviceBase() + '/enrollments/' + encodeURIComponent(name), { method: 'DELETE' });
+    if (!resp.ok) throw new Error(await resp.text());
+    loadEnrollments();
+  } catch (err) {
+    setStatus('Error deleting: ' + err.message, true);
+  }
+}
+
+refreshBtn.addEventListener('click', loadEnrollments);
+loadEnrollments();
+</script>
+</body>
+</html>

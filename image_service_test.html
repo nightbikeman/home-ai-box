@@ -1,0 +1,214 @@
+<!doctype html>
+<!--
+  Local dev tool for testing image_service.py's /analyze endpoint — not
+  deployed anywhere, just open this file directly in a browser (or serve it
+  with `python3 -m http.server`) on the same LAN as the Fedora box.
+
+  Requires image_service.py's CORS middleware (added specifically to let a
+  page like this call the service cross-origin) to already be deployed.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>image-service test</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: system-ui, sans-serif;
+    max-width: 900px;
+    margin: 2rem auto;
+    padding: 0 1rem;
+    line-height: 1.4;
+  }
+  h1 { font-size: 1.3rem; }
+  .row { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin: 0.5rem 0; }
+  input[type=text] { flex: 1; min-width: 220px; padding: 0.4rem; font: inherit; }
+  button { padding: 0.5rem 1rem; font: inherit; cursor: pointer; }
+  button:disabled { cursor: default; opacity: 0.6; }
+  #dropzone {
+    border: 2px dashed #888;
+    border-radius: 8px;
+    padding: 2rem;
+    text-align: center;
+    color: #888;
+    margin: 1rem 0;
+  }
+  #dropzone.drag { border-color: #2979ff; color: #2979ff; }
+  #status { min-height: 1.4em; font-weight: 600; }
+  #status.error { color: #d32f2f; }
+  canvas { max-width: 100%; height: auto; border: 1px solid #ccc; display: block; margin-top: 1rem; }
+  pre {
+    background: rgba(128,128,128,0.1);
+    padding: 0.75rem;
+    overflow-x: auto;
+    border-radius: 6px;
+  }
+  .legend span { display: inline-block; margin-right: 1rem; }
+  .legend .swatch { display: inline-block; width: 0.9em; height: 0.9em; border-radius: 2px; margin-right: 0.3em; vertical-align: middle; }
+  .hint { font-size: 0.85rem; opacity: 0.75; }
+  #sceneOutput { margin-top: 0.75rem; }
+</style>
+</head>
+<body>
+<h1>image-service test</h1>
+<nav><a href="image_service_enroll.html">enroll known faces &rarr;</a></nav>
+
+<div class="row">
+  <label for="serviceUrl">image-service URL:</label>
+  <input type="text" id="serviceUrl" value="http://192.168.1.109:8092">
+</div>
+<div class="row">
+  <label for="sceneUrl">scene-service URL:</label>
+  <input type="text" id="sceneUrl" value="http://192.168.1.109:8093">
+</div>
+
+<div id="dropzone">Drop an image here, or click to choose one</div>
+<input type="file" id="fileInput" accept="image/*" style="display:none">
+
+<div class="row">
+  <button id="analyzeBtn" disabled>Analyze</button>
+  <span id="status"></span>
+</div>
+
+<div class="legend">
+  <span><span class="swatch" style="background:#00c853"></span>object</span>
+  <span><span class="swatch" style="background:#2979ff"></span>known face</span>
+  <span><span class="swatch" style="background:#ff6d00"></span>unknown face</span>
+</div>
+
+<canvas id="canvas"></canvas>
+<div id="sceneOutput"></div>
+<pre id="jsonOutput"></pre>
+
+<script>
+const dropzone = document.getElementById('dropzone');
+const fileInput = document.getElementById('fileInput');
+const analyzeBtn = document.getElementById('analyzeBtn');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const jsonOutput = document.getElementById('jsonOutput');
+const serviceUrlInput = document.getElementById('serviceUrl');
+const sceneUrlInput = document.getElementById('sceneUrl');
+const sceneOutput = document.getElementById('sceneOutput');
+
+let currentImage = null;
+let currentFile = null;
+
+dropzone.addEventListener('click', () => fileInput.click());
+dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('drag'); });
+dropzone.addEventListener('dragleave', () => dropzone.classList.remove('drag'));
+dropzone.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dropzone.classList.remove('drag');
+  if (e.dataTransfer.files.length) loadFile(e.dataTransfer.files[0]);
+});
+fileInput.addEventListener('change', () => {
+  if (fileInput.files.length) loadFile(fileInput.files[0]);
+});
+
+function loadFile(file) {
+  currentFile = file;
+  const img = new Image();
+  img.onload = () => {
+    currentImage = img;
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    ctx.drawImage(img, 0, 0);
+    jsonOutput.textContent = '';
+    setStatus('');
+    analyzeBtn.disabled = false;
+  };
+  img.src = URL.createObjectURL(file);
+}
+
+function setStatus(text, isError = false) {
+  statusEl.textContent = text;
+  statusEl.classList.toggle('error', isError);
+}
+
+analyzeBtn.addEventListener('click', async () => {
+  if (!currentFile) return;
+
+  analyzeBtn.disabled = true;
+  setStatus('Analyzing…');
+  sceneOutput.textContent = '';
+
+  // Two independent services, two independent requests — a scene-service
+  // hiccup shouldn't block showing object/face results, and vice versa.
+  const analyzePromise = postImage(serviceUrlInput.value, '/analyze', currentFile);
+  const scenePromise = postImage(sceneUrlInput.value, '/classify', currentFile);
+
+  try {
+    const data = await analyzePromise;
+    jsonOutput.textContent = JSON.stringify(data, null, 2);
+    drawResults(data);
+    setStatus(`Found ${data.objects.length} object(s), ${data.faces.length} face(s).`);
+  } catch (err) {
+    setStatus('Error: ' + err.message, true);
+  }
+
+  try {
+    renderScene(await scenePromise);
+  } catch (err) {
+    sceneOutput.innerHTML = `<span class="hint">Scene classification unavailable: ${escapeHtml(err.message)}</span>`;
+  }
+
+  analyzeBtn.disabled = false;
+});
+
+async function postImage(baseUrl, path, file) {
+  const base = baseUrl.trim().replace(/\/$/, '');
+  const form = new FormData();
+  form.append('image', file);
+  const resp = await fetch(base + path, { method: 'POST', body: form });
+  const text = await resp.text();
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${text}`);
+  return JSON.parse(text);
+}
+
+function renderScene(data) {
+  const top = data.scenes
+    .map((s) => `${escapeHtml(s.label)} (${(s.confidence * 100).toFixed(0)}%)`)
+    .join(', ');
+  sceneOutput.innerHTML = `<strong>Scene:</strong> ${top}`;
+}
+
+function escapeHtml(s) {
+  const div = document.createElement('div');
+  div.textContent = s;
+  return div.innerHTML;
+}
+
+function drawResults(data) {
+  ctx.drawImage(currentImage, 0, 0);
+  ctx.lineWidth = Math.max(2, canvas.width / 400);
+  const fontSize = Math.max(14, Math.round(canvas.width / 60));
+  ctx.font = `${fontSize}px sans-serif`;
+  ctx.textBaseline = 'top';
+
+  for (const obj of data.objects || []) {
+    drawBox(obj.box, `${obj.label} ${(obj.confidence * 100).toFixed(0)}%`, '#00c853', fontSize);
+  }
+  for (const face of data.faces || []) {
+    const label = `${face.name || 'unknown'} ${(face.confidence * 100).toFixed(0)}%`;
+    drawBox(face.box, label, face.name ? '#2979ff' : '#ff6d00', fontSize);
+  }
+}
+
+function drawBox([x1, y1, x2, y2], label, color, fontSize) {
+  ctx.strokeStyle = color;
+  ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+
+  const textWidth = ctx.measureText(label).width;
+  const textHeight = fontSize + 4;
+  const labelY = Math.max(0, y1 - textHeight);
+  ctx.fillStyle = color;
+  ctx.fillRect(x1, labelY, textWidth + 6, textHeight);
+  ctx.fillStyle = '#000';
+  ctx.fillText(label, x1 + 3, labelY + 2);
+}
+</script>
+</body>
+</html>
