@@ -1,0 +1,663 @@
+<!doctype html>
+<!--
+  Local dev tool for quickly enrolling unrecognized faces straight from the
+  already-scanned photo library, instead of manually drag-dropping photos
+  into image_service_enroll.html. Deployed by ansible/backend.yml alongside
+  services_playground.html on the playground static server, so it can fetch
+  photo bytes same-origin from the ./photos symlink (see backend.yml) rather
+  than needing its own CORS-enabled byte-serving endpoint.
+
+  Flow: pulls candidate photos from photo_library_service's "unknown_face"
+  category, fetches each photo's bytes from ./photos/<relative_path>, and
+  re-runs image_service's /analyze on it live (not the stale DB tag) so a
+  person enrolled earlier in this same session is already recognized and
+  skipped automatically. Any face still unrecognized is shown one at a time,
+  auto-cropped from its detected box; click an existing name or type a new
+  one to enroll via image_service's /enroll. If /enroll rejects the
+  auto-crop (its own re-detection found 0 or 2+ faces in it), falls back to
+  a manual drag-to-select crop editor — the same approach
+  image_service_enroll.html uses for the same reason.
+
+  "Skip" persists, not just for this session: it enrolls the crop under a
+  reserved sentinel name (IGNORE_SENTINEL_NAME) via the same /enroll
+  endpoint, so image-service's own recognition matches this exact face next
+  time and every /analyze call ever after returns a non-null name for it —
+  it drops out of the "unresolved" filter for good, with no database
+  changes needed. The sentinel is filtered back out of the visible people
+  list (here and in image_service_enroll.html) so it doesn't show up as a
+  real person to enroll against. "Ignore this photo" does the same for
+  every still-unresolved face in the current photo at once (e.g. a crowd
+  shot full of strangers), rather than one skip click per face.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>face review</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: system-ui, sans-serif;
+    max-width: 1000px;
+    margin: 2rem auto;
+    padding: 0 1rem;
+    line-height: 1.4;
+  }
+  h1 { font-size: 1.3rem; }
+  h2 { font-size: 1.05rem; margin-top: 1.5rem; }
+  nav a { font-size: 0.9rem; margin-right: 1rem; }
+  .row { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin: 0.5rem 0; }
+  input[type=text] { flex: 1; min-width: 200px; padding: 0.4rem; font: inherit; }
+  button { padding: 0.5rem 1rem; font: inherit; cursor: pointer; }
+  button.secondary { background: none; }
+  button:disabled { cursor: default; opacity: 0.5; }
+  #status { min-height: 1.4em; font-weight: 600; }
+  #status.error { color: #d32f2f; }
+  .hint { font-size: 0.85rem; opacity: 0.75; }
+  .counters { font-size: 0.9rem; opacity: 0.85; margin: 0.5rem 0; }
+
+  #reviewArea { display: none; }
+  .review-columns { display: flex; gap: 1.5rem; flex-wrap: wrap; align-items: flex-start; margin-top: 0.5rem; }
+  .context-col { flex: 2 1 420px; min-width: 280px; }
+  .crop-col { flex: 1 1 200px; min-width: 180px; text-align: center; }
+  .people-col { flex: 1 1 220px; min-width: 200px; }
+
+  canvas { max-width: 100%; height: auto; border: 1px solid #ccc; display: block; }
+  #contextCanvas { cursor: default; }
+  #cropCanvas { margin: 0 auto; }
+
+  .legend { font-size: 0.8rem; opacity: 0.8; margin-top: 0.4rem; }
+  .legend span { display: inline-block; margin-right: 1rem; }
+  .legend .swatch { display: inline-block; width: 0.9em; height: 0.9em; border-radius: 2px; margin-right: 0.3em; vertical-align: middle; }
+
+  #peopleList { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0.5rem 0; }
+  #peopleList button { padding: 0.4rem 0.7rem; font-size: 0.9rem; }
+  #peopleList li.empty { list-style: none; color: #888; font-size: 0.85rem; }
+
+  #caughtUp { display: none; padding: 1rem 0; }
+
+  #manualEditorSection { display: none; margin-top: 1rem; border-top: 1px dashed rgba(128,128,128,0.4); padding-top: 1rem; }
+  #manualCanvas { touch-action: none; cursor: crosshair; }
+</style>
+</head>
+<body>
+<h1>face review</h1>
+<nav>
+  <a href="index.html">&larr; services playground</a>
+  <a href="image_service_enroll.html">manual enroll &rarr;</a>
+</nav>
+
+<div class="row">
+  <label for="libraryUrl">photo-library-service URL:</label>
+  <input type="text" id="libraryUrl" value="http://192.168.1.109:8095">
+</div>
+<div class="row">
+  <label for="imageUrl">image-service URL:</label>
+  <input type="text" id="imageUrl" value="http://192.168.1.109:8092">
+</div>
+<div class="row">
+  <button id="startBtn">Start reviewing</button>
+  <span id="status"></span>
+</div>
+<div class="counters" id="counters"></div>
+
+<div id="reviewArea">
+  <p class="hint" id="photoLabel"></p>
+  <div class="review-columns">
+    <div class="context-col">
+      <canvas id="contextCanvas"></canvas>
+      <div class="legend">
+        <span><span class="swatch" style="background:#2979ff"></span>recognized</span>
+        <span><span class="swatch" style="background:#ff6d00"></span>this face</span>
+        <span><span class="swatch" style="background:#aaaaaa"></span>other unresolved</span>
+      </div>
+    </div>
+    <div class="crop-col">
+      <canvas id="cropCanvas"></canvas>
+      <p class="hint">Auto-cropped from the detected face box.</p>
+    </div>
+    <div class="people-col">
+      <h2>Who is this?</h2>
+      <ul id="peopleList"></ul>
+      <div class="row">
+        <input type="text" id="newNameInput" placeholder="new person's name">
+        <button id="enrollNewBtn">Enroll as new</button>
+      </div>
+      <div class="row">
+        <button id="skipBtn" class="secondary">Skip this face</button>
+      </div>
+      <div class="row">
+        <button id="ignorePhotoBtn" class="secondary">Ignore this photo</button>
+      </div>
+      <p class="hint">Ignores every unresolved face in this photo at once — handy for a crowd shot or background strangers.</p>
+      <div class="row">
+        <button id="skipPhotoBtn" class="secondary">Skip this photo</button>
+      </div>
+      <p class="hint">Just moves on — nothing is remembered, so these faces may come up again later.</p>
+    </div>
+  </div>
+
+  <div id="manualEditorSection">
+    <p class="hint">
+      The auto-crop was rejected (image-service found zero or multiple faces
+      in it) &mdash; drag on the full photo below to select just this one
+      face, then enroll the selection.
+    </p>
+    <canvas id="manualCanvas"></canvas>
+    <div class="row">
+      <button id="manualEnrollBtn">Enroll this selection</button>
+      <button id="manualCancelBtn" class="secondary">Give up on this face</button>
+    </div>
+  </div>
+</div>
+
+<div id="caughtUp">
+  <p><strong>All caught up!</strong> No more unrecognized faces found in the library.</p>
+</div>
+
+<script>
+const FACE_CROP_PADDING_RATIO = 0.6; // unvalidated starting point — tune against real photos
+const BATCH_LIMIT = 25; // random sample size per fetch, not a page size
+// Reserved enrollment name used to make "skip" permanent — see the
+// file-level comment above. Passes image_service.py's NAME_RE (letters,
+// digits, space, - or _), and is filtered out of every people list here.
+const IGNORE_SENTINEL_NAME = '_ignored';
+
+const libraryUrlInput = document.getElementById('libraryUrl');
+const imageUrlInput = document.getElementById('imageUrl');
+const startBtn = document.getElementById('startBtn');
+const statusEl = document.getElementById('status');
+const countersEl = document.getElementById('counters');
+const reviewArea = document.getElementById('reviewArea');
+const caughtUpEl = document.getElementById('caughtUp');
+const photoLabel = document.getElementById('photoLabel');
+const contextCanvas = document.getElementById('contextCanvas');
+const contextCtx = contextCanvas.getContext('2d');
+const cropCanvas = document.getElementById('cropCanvas');
+const cropCtx = cropCanvas.getContext('2d');
+const peopleList = document.getElementById('peopleList');
+const newNameInput = document.getElementById('newNameInput');
+const enrollNewBtn = document.getElementById('enrollNewBtn');
+const skipBtn = document.getElementById('skipBtn');
+const ignorePhotoBtn = document.getElementById('ignorePhotoBtn');
+const skipPhotoBtn = document.getElementById('skipPhotoBtn');
+const manualEditorSection = document.getElementById('manualEditorSection');
+const manualCanvas = document.getElementById('manualCanvas');
+const manualCtx = manualCanvas.getContext('2d');
+const manualEnrollBtn = document.getElementById('manualEnrollBtn');
+const manualCancelBtn = document.getElementById('manualCancelBtn');
+
+let candidateQueue = [];   // [{path, filename}, ...] not yet fetched/analyzed
+let seenPaths = new Set(); // every path ever queued this session, so a fresh
+                            // random batch doesn't re-queue a repeat
+let noMoreCandidates = false;
+
+let currentFaces = [];     // unresolved faces left to show for the current photo
+let currentPhoto = null;   // {path, img, blob} for the photo currentFaces came from
+let currentFace = null;    // the face on screen right now
+let knownPeople = [];      // [name, ...] from image-service /enrollments
+
+let stats = { enrolled: 0, skipped: 0, ignoredPersisted: 0 };
+
+function libraryBase() { return libraryUrlInput.value.trim().replace(/\/$/, ''); }
+function imageBase() { return imageUrlInput.value.trim().replace(/\/$/, ''); }
+
+function setStatus(text, isError = false) {
+  statusEl.textContent = text;
+  statusEl.classList.toggle('error', isError);
+}
+
+function updateCounters() {
+  countersEl.textContent =
+    `Enrolled: ${stats.enrolled}  Skipped: ${stats.skipped} (${stats.ignoredPersisted} remembered permanently)  ` +
+    `Queued candidates: ${candidateQueue.length}${noMoreCandidates ? ' (caught up)' : ''}`;
+}
+
+function escapeHtml(s) {
+  const div = document.createElement('div');
+  div.textContent = s;
+  return div.innerHTML;
+}
+
+// A relative_path can contain subdirectories and arbitrary filename
+// characters (spaces, unicode, '#', '?') — encode each segment but keep
+// the '/' separators intact.
+function encodePhotoPath(relativePath) {
+  return relativePath.split('/').map(encodeURIComponent).join('/');
+}
+
+// --- candidate fetching ----------------------------------------------------
+
+// random=true so consecutive sessions (and long ones) see varied faces
+// instead of walking the library in path order, where a burst of near-
+// identical shots from one event otherwise dominates. ORDER BY RANDOM()
+// reshuffles the whole result set on every call, so there's no offset to
+// page with — each call is a fresh, independent random sample, and
+// seenPaths below filters out anything this session has already queued.
+const MAX_EMPTY_BATCH_RETRIES = 5;
+
+async function loadMoreCandidates() {
+  for (let attempt = 0; attempt < MAX_EMPTY_BATCH_RETRIES; attempt++) {
+    const url = `${libraryBase()}/photos?category=unknown_face&limit=${BATCH_LIMIT}&random=true`;
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
+    const data = await resp.json();
+    if (data.photos.length === 0) {
+      // The library genuinely has nothing left matching the category.
+      noMoreCandidates = true;
+      return;
+    }
+    const fresh = data.photos.filter((p) => !seenPaths.has(p.path));
+    for (const p of fresh) seenPaths.add(p.path);
+    if (fresh.length > 0) {
+      candidateQueue.push(...fresh);
+      return;
+    }
+    // Whole random batch was already seen this session — try again a few
+    // times before giving up; with a large remaining pool this is rare.
+  }
+  noMoreCandidates = true;
+}
+
+async function nextCandidate() {
+  if (candidateQueue.length === 0 && !noMoreCandidates) {
+    await loadMoreCandidates();
+  }
+  if (candidateQueue.length === 0) return null;
+  return candidateQueue.shift();
+}
+
+// --- people list -------------------------------------------------------
+
+async function loadPeople() {
+  const resp = await fetch(imageBase() + '/enrollments');
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const data = await resp.json();
+  knownPeople = data.people;
+  renderPeople();
+}
+
+function renderPeople() {
+  peopleList.innerHTML = '';
+  const visiblePeople = knownPeople.filter((p) => p.name !== IGNORE_SENTINEL_NAME);
+  if (visiblePeople.length === 0) {
+    peopleList.innerHTML = '<li class="empty">No one enrolled yet — type a new name.</li>';
+    return;
+  }
+  for (const p of visiblePeople) {
+    const li = document.createElement('li');
+    li.style.listStyle = 'none';
+    const btn = document.createElement('button');
+    btn.textContent = `${p.name} (${p.embeddings})`;
+    btn.onclick = () => enrollCurrentFace(p.name);
+    li.appendChild(btn);
+    peopleList.appendChild(li);
+  }
+}
+
+// --- main queue advance --------------------------------------------------
+
+async function advance() {
+  setStatus('Loading…');
+  manualEditorSection.style.display = 'none';
+  currentFace = null;
+
+  while (true) {
+    if (currentFaces.length > 0) {
+      currentFace = currentFaces.shift();
+      renderCurrentFace();
+      setStatus('');
+      updateCounters();
+      return;
+    }
+
+    const candidate = await nextCandidate();
+    if (!candidate) {
+      reviewArea.style.display = 'none';
+      caughtUpEl.style.display = 'block';
+      setStatus('');
+      updateCounters();
+      return;
+    }
+
+    try {
+      await loadCandidatePhoto(candidate);
+    } catch (err) {
+      // A single bad photo (decode error, service hiccup) shouldn't stop
+      // the whole review session — log it and just move to the next one.
+      console.warn(`skipping ${candidate.path}: ${err.message}`);
+    }
+  }
+}
+
+async function loadCandidatePhoto(candidate) {
+  const photoResp = await fetch('photos/' + encodePhotoPath(candidate.path));
+  if (!photoResp.ok) throw new Error(`fetching photo: HTTP ${photoResp.status}`);
+  const blob = await photoResp.blob();
+
+  const img = await blobToImage(blob);
+
+  // Fresh, live re-analysis — not the stale DB tag — so anyone enrolled
+  // earlier in this session is already recognized here and this photo can
+  // be skipped without asking again.
+  const form = new FormData();
+  form.append('image', blob, candidate.filename);
+  const analyzeResp = await fetch(imageBase() + '/analyze', { method: 'POST', body: form });
+  if (!analyzeResp.ok) throw new Error(`analyzing photo: HTTP ${analyzeResp.status}`);
+  const analyzeData = await analyzeResp.json();
+
+  currentPhoto = { path: candidate.path, filename: candidate.filename, img, blob, allFaces: analyzeData.faces || [] };
+  currentFaces = (analyzeData.faces || []).filter((f) => f.name === null);
+}
+
+function blobToImage(blob) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('could not decode image'));
+    img.src = URL.createObjectURL(blob);
+  });
+}
+
+// --- rendering -------------------------------------------------------
+
+function renderCurrentFace() {
+  reviewArea.style.display = 'block';
+  caughtUpEl.style.display = 'none';
+  photoLabel.textContent = `${currentPhoto.path}`;
+
+  const img = currentPhoto.img;
+  const maxW = 560;
+  const scale = Math.min(1, maxW / img.naturalWidth);
+  contextCanvas.width = Math.round(img.naturalWidth * scale);
+  contextCanvas.height = Math.round(img.naturalHeight * scale);
+  contextCtx.drawImage(img, 0, 0, contextCanvas.width, contextCanvas.height);
+  contextCtx.lineWidth = 2;
+
+  for (const face of currentPhoto.allFaces) {
+    const isCurrent = face === currentFace;
+    const color = face.name ? '#2979ff' : (isCurrent ? '#ff6d00' : '#aaaaaa');
+    const [x1, y1, x2, y2] = face.box;
+    contextCtx.strokeStyle = color;
+    contextCtx.lineWidth = isCurrent ? 3 : 2;
+    contextCtx.strokeRect(x1 * scale, y1 * scale, (x2 - x1) * scale, (y2 - y1) * scale);
+  }
+
+  drawCrop(currentFace.box);
+}
+
+function paddedCropBox(box, naturalWidth, naturalHeight) {
+  const [x1, y1, x2, y2] = box;
+  const w = x2 - x1, h = y2 - y1;
+  const padX = w * FACE_CROP_PADDING_RATIO;
+  const padY = h * FACE_CROP_PADDING_RATIO;
+  return {
+    sx: Math.max(0, x1 - padX),
+    sy: Math.max(0, y1 - padY),
+    sw: Math.min(naturalWidth, x2 + padX) - Math.max(0, x1 - padX),
+    sh: Math.min(naturalHeight, y2 + padY) - Math.max(0, y1 - padY),
+  };
+}
+
+function drawCrop(box) {
+  const img = currentPhoto.img;
+  const { sx, sy, sw, sh } = paddedCropBox(box, img.naturalWidth, img.naturalHeight);
+  const displaySize = 260;
+  cropCanvas.width = displaySize;
+  cropCanvas.height = displaySize;
+  cropCtx.clearRect(0, 0, displaySize, displaySize);
+  cropCtx.drawImage(img, sx, sy, sw, sh, 0, 0, displaySize, displaySize);
+}
+
+// Takes photo explicitly (rather than reading the global currentPhoto)
+// so a caller can snapshot it before firing a background enroll that
+// outlives the current face/photo being on screen — see skipCurrentFace.
+function cropToBlob(photo, box) {
+  const img = photo.img;
+  const { sx, sy, sw, sh } = paddedCropBox(box, img.naturalWidth, img.naturalHeight);
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(sw);
+  canvas.height = Math.round(sh);
+  canvas.getContext('2d').drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+  return new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.92));
+}
+
+// --- enrollment --------------------------------------------------------
+
+async function enrollBlob(name, blob, filename) {
+  const form = new FormData();
+  form.append('name', name);
+  form.append('images', blob, filename);
+  const resp = await fetch(imageBase() + '/enroll', { method: 'POST', body: form });
+  const text = await resp.text();
+  if (!resp.ok) {
+    const err = new Error(`HTTP ${resp.status}: ${text}`);
+    err.status = resp.status;
+    throw err;
+  }
+  return JSON.parse(text);
+}
+
+async function enrollCurrentFace(name) {
+  if (!currentFace) return;
+  name = name.trim();
+  if (!name) { setStatus('Enter a name first.', true); return; }
+
+  setStatus(`Enrolling "${name}"…`);
+  try {
+    const blob = await cropToBlob(currentPhoto, currentFace.box);
+    const data = await enrollBlob(name, blob, currentPhoto.filename);
+    stats.enrolled += 1;
+    setStatus(`Enrolled "${data.name}": ${data.embeddings_total} photo(s) total.`);
+    newNameInput.value = '';
+    await loadPeople();
+    await advance();
+  } catch (err) {
+    if (err.status === 400) {
+      // The auto-crop's own re-detection found zero or multiple faces —
+      // same failure mode image_service_enroll.html's manual crop guards
+      // against. Fall back to a manual drag-select on the full photo
+      // instead of losing this face entirely.
+      setStatus(`Auto-crop rejected: ${err.message}. Select the face manually below.`, true);
+      openManualEditor(name);
+    } else {
+      setStatus('Error: ' + err.message, true);
+    }
+  }
+}
+
+enrollNewBtn.addEventListener('click', () => enrollCurrentFace(newNameInput.value));
+newNameInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') enrollCurrentFace(newNameInput.value); });
+
+// Persisting a skip (see IGNORE_SENTINEL_NAME above) means a real /enroll
+// round-trip per face — face detection/embedding on this box's weak CPU
+// makes each one take a second or more (same cost as /analyze). Don't make
+// the user wait on it to see the next face/photo: snapshot the faces/photo
+// being ignored, kick the persist off in the background (sequentially, one
+// /enroll at a time — image_service's own synchronous face-detection call
+// blocks its event loop anyway, so concurrent requests would just queue up;
+// doing it explicitly here avoids relying on that), and advance
+// immediately. The only user-visible trace is the "remembered permanently"
+// counter ticking up as each one resolves.
+async function persistIgnoreAllInBackground(faces, photo) {
+  for (const face of faces) {
+    try {
+      const blob = await cropToBlob(photo, face.box);
+      await enrollBlob(IGNORE_SENTINEL_NAME, blob, photo.filename);
+      stats.ignoredPersisted += 1;
+      updateCounters();
+    } catch (err) {
+      // Same "wrong face count" failure mode a real enrollment can hit —
+      // not worth interrupting the (already-moved-on) user for, so this
+      // one just silently falls back to a session-only skip.
+      console.warn(`Could not remember a skipped face in ${photo.path}: ${err.message}`);
+    }
+  }
+}
+
+async function skipCurrentFace() {
+  if (!currentFace) { await advance(); return; }
+  stats.skipped += 1;
+  persistIgnoreAllInBackground([currentFace], currentPhoto); // not awaited — see comment above
+  setStatus('');
+  await advance();
+}
+
+skipBtn.addEventListener('click', skipCurrentFace);
+
+async function ignoreCurrentPhoto() {
+  if (!currentFace || !currentPhoto) { await advance(); return; }
+  // Every unresolved face left in this photo: the one on screen plus any
+  // still queued behind it (currentFaces holds only this photo's faces —
+  // see loadCandidatePhoto/advance).
+  const facesToIgnore = [currentFace, ...currentFaces];
+  const photo = currentPhoto;
+  stats.skipped += facesToIgnore.length;
+  persistIgnoreAllInBackground(facesToIgnore, photo); // not awaited
+  currentFaces = []; // drop the rest of this photo's queue so advance() moves to a new candidate
+  setStatus('');
+  await advance();
+}
+
+ignorePhotoBtn.addEventListener('click', ignoreCurrentPhoto);
+
+async function skipCurrentPhoto() {
+  if (!currentFace || !currentPhoto) { await advance(); return; }
+  // Same face-counting convention as ignoreCurrentPhoto, but deliberately
+  // no persistIgnoreAllInBackground call — nothing is enrolled, so these
+  // faces are free to come up again in a future session.
+  stats.skipped += 1 + currentFaces.length;
+  currentFaces = []; // drop the rest of this photo's queue so advance() moves to a new candidate
+  setStatus('');
+  await advance();
+}
+
+skipPhotoBtn.addEventListener('click', skipCurrentPhoto);
+
+// --- manual crop fallback ------------------------------------------------
+
+let manualScale = 1;
+let manualSelection = null;
+let manualDragging = false;
+let manualDragStart = null;
+let manualPendingName = null;
+
+function openManualEditor(name) {
+  manualPendingName = name;
+  manualSelection = null;
+  manualEditorSection.style.display = 'block';
+
+  const img = currentPhoto.img;
+  const maxW = 700;
+  manualScale = Math.min(1, maxW / img.naturalWidth);
+  manualCanvas.width = Math.round(img.naturalWidth * manualScale);
+  manualCanvas.height = Math.round(img.naturalHeight * manualScale);
+  redrawManualEditor();
+  manualEditorSection.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+function redrawManualEditor() {
+  manualCtx.clearRect(0, 0, manualCanvas.width, manualCanvas.height);
+  manualCtx.drawImage(currentPhoto.img, 0, 0, manualCanvas.width, manualCanvas.height);
+  if (manualSelection && manualSelection.w > 2 && manualSelection.h > 2) {
+    manualCtx.strokeStyle = '#2979ff';
+    manualCtx.lineWidth = 2;
+    manualCtx.strokeRect(manualSelection.x, manualSelection.y, manualSelection.w, manualSelection.h);
+    manualCtx.fillStyle = 'rgba(41,121,255,0.15)';
+    manualCtx.fillRect(manualSelection.x, manualSelection.y, manualSelection.w, manualSelection.h);
+  }
+}
+
+manualCanvas.addEventListener('pointerdown', (e) => {
+  manualCanvas.setPointerCapture(e.pointerId);
+  const rect = manualCanvas.getBoundingClientRect();
+  manualDragStart = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  manualDragging = true;
+  manualSelection = { x: manualDragStart.x, y: manualDragStart.y, w: 0, h: 0 };
+});
+manualCanvas.addEventListener('pointermove', (e) => {
+  if (!manualDragging) return;
+  const rect = manualCanvas.getBoundingClientRect();
+  const x = Math.max(0, Math.min(manualCanvas.width, e.clientX - rect.left));
+  const y = Math.max(0, Math.min(manualCanvas.height, e.clientY - rect.top));
+  manualSelection = {
+    x: Math.min(manualDragStart.x, x),
+    y: Math.min(manualDragStart.y, y),
+    w: Math.abs(x - manualDragStart.x),
+    h: Math.abs(y - manualDragStart.y),
+  };
+  redrawManualEditor();
+});
+manualCanvas.addEventListener('pointerup', () => { manualDragging = false; });
+
+function manualSelectionToBlob() {
+  if (!manualSelection || manualSelection.w < 5 || manualSelection.h < 5) return null;
+  const sx = manualSelection.x / manualScale;
+  const sy = manualSelection.y / manualScale;
+  const sw = manualSelection.w / manualScale;
+  const sh = manualSelection.h / manualScale;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(sw);
+  canvas.height = Math.round(sh);
+  canvas.getContext('2d').drawImage(currentPhoto.img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+  return new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.92));
+}
+
+manualEnrollBtn.addEventListener('click', async () => {
+  const blob = await manualSelectionToBlob();
+  if (!blob) {
+    setStatus('Drag a selection around the face first.', true);
+    return;
+  }
+  setStatus(`Enrolling "${manualPendingName}"…`);
+  try {
+    const data = await enrollBlob(manualPendingName, blob, currentPhoto.filename);
+    stats.enrolled += 1;
+    setStatus(`Enrolled "${data.name}": ${data.embeddings_total} photo(s) total.`);
+    await loadPeople();
+    await advance();
+  } catch (err) {
+    setStatus('Error: ' + err.message, true);
+  }
+});
+
+manualCancelBtn.addEventListener('click', async () => {
+  stats.skipped += 1;
+  // manualSelectionToBlob is a local canvas op (fast) — fine to await.
+  // The slow part is the /enroll round-trip, so that runs in the
+  // background rather than delaying the next face (see skipCurrentFace).
+  const blob = await manualSelectionToBlob();
+  if (blob) {
+    const filename = currentPhoto.filename;
+    enrollBlob(IGNORE_SENTINEL_NAME, blob, filename)
+      .then(() => { stats.ignoredPersisted += 1; updateCounters(); })
+      .catch((err) => console.warn(`Could not remember skipped face in ${filename}: ${err.message}`));
+    setStatus('');
+  } else {
+    setStatus('');
+  }
+  await advance();
+});
+
+// --- start ---------------------------------------------------------------
+
+startBtn.addEventListener('click', async () => {
+  startBtn.disabled = true;
+  candidateQueue = [];
+  seenPaths = new Set();
+  noMoreCandidates = false;
+  currentFaces = [];
+  stats = { enrolled: 0, skipped: 0, ignoredPersisted: 0 };
+  caughtUpEl.style.display = 'none';
+  try {
+    await loadPeople();
+    await advance();
+  } catch (err) {
+    setStatus('Error: ' + err.message, true);
+  } finally {
+    startBtn.disabled = false;
+  }
+});
+</script>
+</body>
+</html>
