@@ -5,7 +5,62 @@
 # re-running it instead of SSHing in and tinkering. Also deploys two tool
 # services that give the LLM function-calling abilities the original manual
 # setup didn't have: search-service (web_search, see search_service.py) and
-# weather-service (get_weather, see weather_service.py).
+# weather-service (get_weather, see weather_service.py). And two further
+# standalone (not LLM-tool-wired) services: image-service, for object
+# detection and face recognition (see image_service.py), and scene-service,
+# for scene classification (beach/mountain/etc — see scene_service.py). And
+# a plain static file server, playground, serving services_playground.html
+# (a one-page, tabbed tester UI for every service above plus TTS/STT/LLM) —
+# no pip deps at all, just python3's stdlib http.server.
+#
+# Also deploys the photo-library feature: photo_scan.py (a CLI, NOT a
+# systemd service — run manually by steve to classify photos under
+# /home2/steve/Pictures via image-service/scene-service and store results
+# in a shared SQLite database) and photo_library_service.py (a read-only
+# query service over that database, for a future slideshow consumer). This
+# is the first place a human-run process (photo_scan.py) and a systemd-run
+# service (photo-library-service) need to share mutable state — solved by
+# adding steve as a supplementary member of the new photo-library group
+# (not by running any service as steve, which would break the
+# dedicated-unprivileged-user principle above) plus a setgid, group-writable
+# directory. See the task comments in that section for the full reasoning.
+#
+# Also NFS-exports /home2/steve (read-only, scoped to host `kiwi`) so a
+# slideshow consumer running there can read photo files directly by the
+# relative path photo-library-service returns — that service deliberately
+# only returns metadata, not image bytes, so something on the consumer side
+# needs filesystem access to the same root. kiwi itself isn't part of this
+# playbook's managed hosts (it doesn't run any of this project's services,
+# it's just a consumer), so its mount is set up manually via SSH/fstab, not
+# ansible-managed here.
+#
+# The playground also serves face_review.html, a page for quickly enrolling
+# unrecognized faces straight from the scanned library: it pulls candidates
+# from photo_library_service's "unknown_face" category and reads photo bytes
+# from a new ./photos symlink into photos_root (added to the playground
+# directory precisely so a browser can fetch them same-origin, without a new
+# service/port). That symlink needs playground_service_user to be able to
+# read photos_root, which it can't by default — granted via ACL (additive,
+# doesn't touch the existing owner/group/mode that the kiwi NFS export
+# above relies on) rather than chown/chmod.
+#
+# Also deploys video_scan.py alongside photo_scan.py (same CLI-not-service
+# treatment, same shared database, same photo-library group/directory) —
+# classifies videos by extracting a few representative frames via cv2
+# (opencv-python) and running them through image-service/scene-service like
+# any photo. Deliberately not ffmpeg/ffprobe (both installed on this box,
+# but this box's system ffmpeg is the ffmpeg-free Fedora package with
+# H.264/HEVC decoding disabled for patent-licensing reasons, confirmed to
+# fail outright on most of this collection's actual video codec) — see
+# video_scan.py's own docstring for the full story. Results land in
+# photo_library_service's new /videos and /video-categories endpoints,
+# mirroring /photos and /categories exactly.
+#
+# image-service's YOLO model and scene-service's Places365 model both have
+# no official pinned ONNX download URL (see each file's docstring and the
+# comments above their download tasks below), so both must be exported
+# off-box and placed at ansible/files/yolov8n.onnx and
+# ansible/files/resnet18_places365.onnx before running this playbook.
 #
 # Deliberately does NOT touch ollama.service or the open-webui container
 # also running on this box — those are left alone, no tasks here reference
@@ -95,6 +150,71 @@
     weather_service_dir: /opt/weather-service
     weather_port: 8091
 
+    image_service_user: image-service
+    image_service_dir: /opt/image-service
+    image_service_models_dir: "{{ image_service_dir }}/models"
+    image_service_known_faces_dir: "{{ image_service_dir }}/known_faces"
+    image_port: 8092
+    yolo_model_file: yolov8n.onnx
+    insightface_pack: buffalo_s
+
+    scene_service_user: scene-service
+    scene_service_dir: /opt/scene-service
+    scene_service_models_dir: "{{ scene_service_dir }}/models"
+    scene_port: 8093
+    scene_model_file: resnet18_places365.onnx
+    scene_categories_file: categories_places365.txt
+    scene_categories_url: https://raw.githubusercontent.com/CSAILVision/places365/master/categories_places365.txt
+
+    orientation_service_user: orientation-service
+    orientation_service_dir: /opt/orientation-service
+    orientation_service_models_dir: "{{ orientation_service_dir }}/models"
+    orientation_port: 8096
+    orientation_model_file: orientation.onnx
+
+    # laya-service wraps laya-serve (third-party, laya-ai.com, Apache 2.0) —
+    # a fast local classification/routing model used to decide which tool
+    # (if any) voice_assistant.py should force, replacing the old
+    # FORCE_TOOL_PATTERNS regex as the primary mechanism (regex stays as a
+    # fallback). Unlike every other ML service on this box, laya-serve
+    # requires torch/transformers unconditionally — installed into its own
+    # venv (see the task below) specifically so that stays isolated to this
+    # one service instead of landing in the shared system site-packages
+    # every other --break-system-packages service here shares.
+    laya_service_user: laya-service
+    laya_service_dir: /opt/laya-service
+    laya_service_cache_dir: "{{ laya_service_dir }}/cache"
+    laya_port: 8097
+    laya_device: cpu
+    laya_checkpoint: laya
+    # Conservative default given this box's shared 8-thread budget
+    # (backend_threads, also used by llama.cpp/whisper.cpp) — revisit after
+    # laya_benchmark.py's on-box latency numbers.
+    laya_threads: 4
+
+    playground_service_user: playground
+    playground_dir: /opt/playground
+    playground_port: 8094
+
+    photo_library_service_user: photo-library
+    photo_library_group: photo-library
+    photo_library_service_dir: /opt/photo-library
+    photo_library_db_path: "{{ photo_library_service_dir }}/photo_library.db"
+    photo_library_port: 8095
+    photos_root: /home2/steve
+
+    # photo-prefs-service centralizes photo_slideshow's per-photo rotation/
+    # hidden/orientation-checked state (see PHOTO_PREFS_SERVICE_SPEC.md at
+    # the repo root) — deliberately its own service/DB, not folded into
+    # photo_library_service.py/photo_library.db (see that spec's "Where
+    # this fits" section for why).
+    photo_prefs_service_user: photo-prefs-service
+    photo_prefs_service_dir: /opt/photo-prefs-service
+    photo_prefs_port: 8098
+
+    nfs_export_path: /home2/steve
+    nfs_export_client: kiwi
+
   tasks:
     - name: Install build dependencies
       ansible.builtin.dnf:
@@ -118,6 +238,13 @@
         - "{{ tts_service_user }}"
         - "{{ search_service_user }}"
         - "{{ weather_service_user }}"
+        - "{{ image_service_user }}"
+        - "{{ scene_service_user }}"
+        - "{{ orientation_service_user }}"
+        - "{{ laya_service_user }}"
+        - "{{ playground_service_user }}"
+        - "{{ photo_library_service_user }}"
+        - "{{ photo_prefs_service_user }}"
 
     # --- llama.cpp -------------------------------------------------------
 
@@ -461,6 +588,586 @@
         enabled: true
         state: started
 
+    # --- image classification / face recognition service ------------------
+
+    - name: Ensure image-service directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ image_service_user }}"
+        group: "{{ image_service_user }}"
+        mode: "0755"
+      loop:
+        - "{{ image_service_dir }}"
+        - "{{ image_service_models_dir }}"
+
+    # Unlike the dirs above, this one holds runtime-mutable state (enrolled
+    # face embeddings), not static code/models — writable by the service
+    # user and not world-readable, since it's biometric-adjacent data.
+    - name: Ensure image-service known_faces directory exists
+      ansible.builtin.file:
+        path: "{{ image_service_known_faces_dir }}"
+        state: directory
+        owner: "{{ image_service_user }}"
+        group: "{{ image_service_user }}"
+        mode: "0750"
+
+    # A different weight class from the search/weather deps above —
+    # insightface pulls in opencv/scikit-image/scikit-learn/scipy and
+    # compiles some extensions — kept as its own task, same reasoning as
+    # llama.cpp/whisper.cpp/TTS each getting their own task blocks.
+    - name: Install image-service Python dependencies
+      ansible.builtin.pip:
+        name:
+          - fastapi
+          - "uvicorn[standard]"
+          - python-multipart
+          - onnxruntime
+          - insightface
+          - numpy
+          - pillow
+        extra_args: --break-system-packages
+
+    - name: Deploy image_service.py
+      ansible.builtin.copy:
+        src: ../image_service.py
+        dest: "{{ image_service_dir }}/image_service.py"
+        owner: "{{ image_service_user }}"
+        group: "{{ image_service_user }}"
+        mode: "0644"
+      notify: restart image-service
+
+    # No official pinned ONNX download exists for YOLOv8n — Ultralytics only
+    # publishes .pt weights, and exporting to ONNX normally requires torch,
+    # which this box deliberately doesn't have (see image_service.py's
+    # docstring). Export it once off-box instead:
+    #   pip install ultralytics
+    #   yolo export model=yolov8n.pt format=onnx imgsz=640 opset=12
+    # and place the result at ansible/files/yolov8n.onnx before running
+    # this playbook.
+    - name: Deploy YOLO ONNX model
+      ansible.builtin.copy:
+        src: "files/{{ yolo_model_file }}"
+        dest: "{{ image_service_models_dir }}/{{ yolo_model_file }}"
+        owner: "{{ image_service_user }}"
+        group: "{{ image_service_user }}"
+        mode: "0644"
+      notify: restart image-service
+
+    # insightface's own downloader (from storage.insightface.ai) is the
+    # officially supported way to fetch the buffalo_s pack — hand-pinning a
+    # release zip URL proved unreliable when researching this (see
+    # image_service.py's docstring). Triggered once here, at provision time,
+    # rather than on first live request. There's no env-var override for the
+    # model cache dir (confirmed against the installed insightface source —
+    # an earlier version of this task assumed INSIGHTFACE_HOME and it's not
+    # actually read anywhere); FaceAnalysis takes a `root=` constructor
+    # kwarg instead, which both this command and image_service.py pass
+    # explicitly — required regardless of $HOME, since the service user has
+    # create_home:false.
+    - name: Pre-warm insightface buffalo_s model cache
+      become_user: "{{ image_service_user }}"
+      ansible.builtin.command:
+        cmd: >
+          python3 -c "from insightface.app import FaceAnalysis;
+          FaceAnalysis(name='{{ insightface_pack }}', root='{{ image_service_models_dir }}/insightface').prepare(ctx_id=-1)"
+        creates: "{{ image_service_models_dir }}/insightface/models/{{ insightface_pack }}"
+
+    - name: Install image-service systemd unit
+      ansible.builtin.template:
+        src: templates/image-service.service.j2
+        dest: /etc/systemd/system/image-service.service
+        mode: "0644"
+      notify: restart image-service
+
+    - name: Enable and start image-service
+      ansible.builtin.systemd:
+        name: image-service
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    # --- scene classification service --------------------------------------
+
+    - name: Ensure scene-service directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ scene_service_user }}"
+        group: "{{ scene_service_user }}"
+        mode: "0755"
+      loop:
+        - "{{ scene_service_dir }}"
+        - "{{ scene_service_models_dir }}"
+
+    - name: Install scene-service Python dependencies
+      ansible.builtin.pip:
+        name:
+          - fastapi
+          - "uvicorn[standard]"
+          - python-multipart
+          - onnxruntime
+          - numpy
+          - pillow
+        extra_args: --break-system-packages
+
+    - name: Deploy scene_service.py
+      ansible.builtin.copy:
+        src: ../scene_service.py
+        dest: "{{ scene_service_dir }}/scene_service.py"
+        owner: "{{ scene_service_user }}"
+        group: "{{ scene_service_user }}"
+        mode: "0644"
+      notify: restart scene-service
+
+    # No official pinned ONNX download exists for the Places365 resnet18 —
+    # CSAILVision only distributes a PyTorch .pth.tar checkpoint. Export it
+    # once off-box (see scene_service.py's docstring for the exact export
+    # steps) and place the result at ansible/files/resnet18_places365.onnx
+    # before running this playbook.
+    - name: Deploy scene classification ONNX model
+      ansible.builtin.copy:
+        src: "files/{{ scene_model_file }}"
+        dest: "{{ scene_service_models_dir }}/{{ scene_model_file }}"
+        owner: "{{ scene_service_user }}"
+        group: "{{ scene_service_user }}"
+        mode: "0644"
+      notify: restart scene-service
+
+    # Unlike the ONNX model, the category label file is directly fetchable
+    # from the official GitHub repo, so this one's a plain pinned download.
+    - name: Download scene category labels
+      ansible.builtin.get_url:
+        url: "{{ scene_categories_url }}"
+        dest: "{{ scene_service_models_dir }}/{{ scene_categories_file }}"
+        owner: "{{ scene_service_user }}"
+        group: "{{ scene_service_user }}"
+        mode: "0644"
+      notify: restart scene-service
+
+    - name: Install scene-service systemd unit
+      ansible.builtin.template:
+        src: templates/scene-service.service.j2
+        dest: /etc/systemd/system/scene-service.service
+        mode: "0644"
+      notify: restart scene-service
+
+    - name: Enable and start scene-service
+      ansible.builtin.systemd:
+        name: scene-service
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    # --- orientation detection service --------------------------------------
+
+    - name: Ensure orientation-service directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ orientation_service_user }}"
+        group: "{{ orientation_service_user }}"
+        mode: "0755"
+      loop:
+        - "{{ orientation_service_dir }}"
+        - "{{ orientation_service_models_dir }}"
+
+    - name: Install orientation-service Python dependencies
+      ansible.builtin.pip:
+        name:
+          - fastapi
+          - "uvicorn[standard]"
+          - python-multipart
+          - onnxruntime
+          - numpy
+          - pillow
+        extra_args: --break-system-packages
+
+    - name: Deploy orientation_service.py
+      ansible.builtin.copy:
+        src: ../orientation_service.py
+        dest: "{{ orientation_service_dir }}/orientation_service.py"
+        owner: "{{ orientation_service_user }}"
+        group: "{{ orientation_service_user }}"
+        mode: "0644"
+      notify: restart orientation-service
+
+    # No pinned public download exists for this ONNX form — export it once
+    # off-box (see export_orientation_model.py) from ternaus/check_orientation's
+    # pretrained weights and place the result at
+    # ansible/files/orientation.onnx before running this playbook.
+    - name: Deploy orientation detection ONNX model
+      ansible.builtin.copy:
+        src: "files/{{ orientation_model_file }}"
+        dest: "{{ orientation_service_models_dir }}/{{ orientation_model_file }}"
+        owner: "{{ orientation_service_user }}"
+        group: "{{ orientation_service_user }}"
+        mode: "0644"
+      notify: restart orientation-service
+
+    - name: Install orientation-service systemd unit
+      ansible.builtin.template:
+        src: templates/orientation-service.service.j2
+        dest: /etc/systemd/system/orientation-service.service
+        mode: "0644"
+      notify: restart orientation-service
+
+    - name: Enable and start orientation-service
+      ansible.builtin.systemd:
+        name: orientation-service
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    # --- Laya AI decision-model service (fast tool-routing classifier) ------
+    #
+    # Third-party (laya-ai.com, Apache 2.0), served via the laya[serve]
+    # console-script laya-serve — not this repo's own uvicorn-module pattern.
+    # Unlike image/scene/orientation above (deliberately ONNX-only to avoid
+    # torch at runtime), laya-serve requires transformers+torch
+    # unconditionally. Approved as an isolated exception for this one
+    # service only, installed into its own venv (the one venv in this repo —
+    # every other service installs system-wide via --break-system-packages)
+    # so torch/transformers don't land in the shared system site-packages
+    # every other Python service here shares.
+    #
+    # No model-download task here: laya-serve pulls the pinned/versioned
+    # "laya" checkpoint from Hugging Face on first start (LAYA_PRELOAD=1),
+    # caching under HF_HOME (laya_service_cache_dir below) — unlike the
+    # YOLO/Places365/orientation ONNX models, which have no official pinned
+    # download and so had to be exported off-box once and shipped via
+    # ansible/files instead. This box already has outbound internet access
+    # (search-service/weather-service both require it), but the download
+    # hasn't been watched end-to-end on this box yet — confirm via
+    # `journalctl -u laya-service` after first deploy.
+    #
+    # Primary consumer is voice_assistant.py's classify_tool_via_laya() —
+    # see its module docstring / the "Tool calling" section in this repo's
+    # CLAUDE.md. Only wire that in after running laya_benchmark.py on-box
+    # (this CPU is much older than the hardware Laya's own docs benchmark
+    # against) — see that script's docstring.
+
+    - name: Ensure laya-service directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ laya_service_user }}"
+        group: "{{ laya_service_user }}"
+        mode: "0755"
+      loop:
+        - "{{ laya_service_dir }}"
+        - "{{ laya_service_cache_dir }}"
+
+    - name: Install laya-service Python dependencies (isolated venv — see note above)
+      ansible.builtin.pip:
+        name:
+          - "laya[serve]"
+        virtualenv: "{{ laya_service_dir }}/venv"
+        virtualenv_command: /usr/bin/python3 -m venv
+
+    # laya-serve (the laya[serve] console script) ships with no CORS support
+    # at all — confirmed by reading its installed source — so
+    # services_playground.html's cross-origin fetch() failed outright
+    # (browser preflight got a bare 405). laya_service.py is a thin wrapper
+    # adding the same open-CORS middleware every other hand-written service
+    # in this repo already uses (see weather_service.py/search_service.py),
+    # run via uvicorn like them instead of the bare laya-serve entry point.
+    - name: Deploy laya_service.py (CORS wrapper around laya-serve's app)
+      ansible.builtin.copy:
+        src: ../laya_service.py
+        dest: "{{ laya_service_dir }}/laya_service.py"
+        owner: "{{ laya_service_user }}"
+        group: "{{ laya_service_user }}"
+        mode: "0644"
+      notify: restart laya-service
+
+    - name: Install laya-service systemd unit
+      ansible.builtin.template:
+        src: templates/laya-service.service.j2
+        dest: /etc/systemd/system/laya-service.service
+        mode: "0644"
+      notify: restart laya-service
+
+    - name: Enable and start laya-service
+      ansible.builtin.systemd:
+        name: laya-service
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    # --- services playground (static tester UI) -----------------------------
+
+    - name: Ensure playground directory exists
+      ansible.builtin.file:
+        path: "{{ playground_dir }}"
+        state: directory
+        owner: "{{ playground_service_user }}"
+        group: "{{ playground_service_user }}"
+        mode: "0755"
+
+    # No pip dependencies at all — python3's stdlib http.server is a plain
+    # static file server, which is all a self-contained HTML+JS page needs.
+    - name: Deploy services_playground.html as index.html
+      ansible.builtin.copy:
+        src: ../services_playground.html
+        dest: "{{ playground_dir }}/index.html"
+        owner: "{{ playground_service_user }}"
+        group: "{{ playground_service_user }}"
+        mode: "0644"
+      notify: restart playground
+
+    # Served alongside index.html so the playground's API tab can fetch it
+    # same-origin (no CORS to worry about) as ./openapi.yaml.
+    - name: Deploy openapi.yaml
+      ansible.builtin.copy:
+        src: ../openapi.yaml
+        dest: "{{ playground_dir }}/openapi.yaml"
+        owner: "{{ playground_service_user }}"
+        group: "{{ playground_service_user }}"
+        mode: "0644"
+      notify: restart playground
+
+    # face_review.html (below) needs to get real photo bytes into the
+    # browser to review unrecognized faces — today those are only reachable
+    # via the NFS export scoped to host kiwi. Rather than stand up a new
+    # dedicated service just to serve bytes, symlink photos_root straight
+    # into the directory http.server already serves (it follows symlinks by
+    # default), so the browser can fetch them same-origin as the dashboard
+    # at /photos/<relative_path> — no CORS, no new port.
+    - name: Symlink photos_root into the playground directory
+      ansible.builtin.file:
+        src: "{{ photos_root }}"
+        dest: "{{ playground_dir }}/photos"
+        state: link
+
+    # playground_service_user has no access to photos_root otherwise (only
+    # steve and, via the photo-library group, the photo-library-service side
+    # do). Granted via ACL rather than chown/chmod so it only *adds*
+    # permissions and can't disturb whatever the existing owner/group/mode
+    # setup relies on for the kiwi NFS export. The default ACL on the
+    # directory covers photos steve adds later too. Unvalidated against the
+    # real box from here — confirm after applying that playground_service_user
+    # can actually read a real file under photos_root.
+    - name: Grant playground read access to photos_root via ACL
+      ansible.posix.acl:
+        path: "{{ photos_root }}"
+        entity: "{{ playground_service_user }}"
+        etype: user
+        permissions: rX
+        recursive: true
+        state: present
+
+    - name: Grant playground read access to future photos via default ACL
+      ansible.posix.acl:
+        path: "{{ photos_root }}"
+        entity: "{{ playground_service_user }}"
+        etype: user
+        permissions: rX
+        default: true
+        recursive: true
+        state: present
+
+    # Served alongside index.html — the "quickly enroll unknown faces" page,
+    # pulling candidates from photo_library_service's unknown_face category
+    # and photo bytes from the ./photos symlink above.
+    - name: Deploy face_review.html
+      ansible.builtin.copy:
+        src: ../face_review.html
+        dest: "{{ playground_dir }}/face_review.html"
+        owner: "{{ playground_service_user }}"
+        group: "{{ playground_service_user }}"
+        mode: "0644"
+      notify: restart playground
+
+    - name: Install playground systemd unit
+      ansible.builtin.template:
+        src: templates/playground.service.j2
+        dest: /etc/systemd/system/playground.service
+        mode: "0644"
+      notify: restart playground
+
+    - name: Enable and start playground
+      ansible.builtin.systemd:
+        name: playground
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    # --- photo library (scan CLI + query service) --------------------------
+    #
+    # photo_library_service.py runs as its own dedicated unprivileged user
+    # like every other service here — that principle isn't broken. The new
+    # thing is photo_scan.py, a CLI run manually by steve (not systemd), that
+    # needs write access to the same SQLite database the query service reads.
+    # Rather than run any service as steve, steve instead gains supplementary
+    # membership in the new photo-library *group*, and the directory is
+    # setgid + group-writable so files either side creates stay accessible
+    # to both. This is the narrowest exception that preserves "services never
+    # run as the shared human login" while still letting the two share state.
+
+    - name: Add steve to the photo-library group (so photo_scan.py can write the shared DB)
+      ansible.builtin.user:
+        name: steve
+        groups: "{{ photo_library_group }}"
+        append: true   # critical — must only add, never reset steve's existing groups
+
+    - name: Ensure photo-library service directory exists (setgid, group-writable)
+      ansible.builtin.file:
+        path: "{{ photo_library_service_dir }}"
+        state: directory
+        owner: "{{ photo_library_service_user }}"
+        group: "{{ photo_library_group }}"
+        mode: "2775"   # setgid: files steve creates here (the DB + its WAL/SHM
+                        # sidecar files) inherit group photo-library regardless
+                        # of steve's umask, keeping them writable by both sides.
+
+    # Lighter than every existing service's pip task — no multipart/numpy/
+    # onnxruntime needed, this service only ever reads sqlite3 (stdlib).
+    - name: Install photo-library-service Python dependencies
+      ansible.builtin.pip:
+        name:
+          - fastapi
+          - "uvicorn[standard]"
+        extra_args: --break-system-packages
+
+    - name: Deploy photo_library_service.py
+      ansible.builtin.copy:
+        src: ../photo_library_service.py
+        dest: "{{ photo_library_service_dir }}/photo_library_service.py"
+        owner: "{{ photo_library_service_user }}"
+        group: "{{ photo_library_group }}"
+        mode: "0644"
+      notify: restart photo-library-service
+
+    # Not a systemd service — copied here so steve can run it manually via
+    # `python3 /opt/photo-library/photo_scan.py`. requests is already
+    # installed system-wide by the search/weather pip task above.
+    - name: Deploy photo_scan.py (CLI, run manually by steve)
+      ansible.builtin.copy:
+        src: ../photo_scan.py
+        dest: "{{ photo_library_service_dir }}/photo_scan.py"
+        owner: "{{ photo_library_service_user }}"
+        group: "{{ photo_library_group }}"
+        mode: "0644"
+
+    # video_scan.py's frame extraction needs cv2 (opencv-python), which
+    # happens to already be present on this box as a transitive dependency
+    # of image-service's own insightface install (a different system user —
+    # everything here installs system-wide via --break-system-packages, so
+    # steve sees it too) — confirmed live, but that's an implicit coupling
+    # this project's "ansible is the source of truth" convention shouldn't
+    # rely on, so it's declared explicitly here too. NOT ffmpeg/ffprobe:
+    # this box's system ffmpeg is the ffmpeg-free Fedora package, built with
+    # H.264/HEVC decoding disabled for patent-licensing reasons — confirmed
+    # live it fails on the large majority of this collection's actual video
+    # codec, where opencv-python's bundled, unrestricted codec support does
+    # not. See video_scan.py's own docstring for the full story.
+    - name: Install video-scan Python dependencies
+      ansible.builtin.pip:
+        name:
+          - opencv-python
+        extra_args: --break-system-packages
+
+    # Not a systemd service — copied here so steve can run it manually via
+    # `python3 /opt/photo-library/video_scan.py`, same as photo_scan.py.
+    - name: Deploy video_scan.py (CLI, run manually by steve)
+      ansible.builtin.copy:
+        src: ../video_scan.py
+        dest: "{{ photo_library_service_dir }}/video_scan.py"
+        owner: "{{ photo_library_service_user }}"
+        group: "{{ photo_library_group }}"
+        mode: "0644"
+
+    - name: Install photo-library-service systemd unit
+      ansible.builtin.template:
+        src: templates/photo-library-service.service.j2
+        dest: /etc/systemd/system/photo-library-service.service
+        mode: "0644"
+      notify: restart photo-library-service
+
+    - name: Enable and start photo-library-service
+      ansible.builtin.systemd:
+        name: photo-library-service
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    # --- photo-prefs-service (rotation/hidden/orientation-checked state) ---
+    #
+    # See PHOTO_PREFS_SERVICE_SPEC.md at the repo root: a new, independent
+    # service/DB (not folded into photo_library_service.py/photo_library.db)
+    # centralizing photo_slideshow's per-photo preferences, previously
+    # trapped in a local JSON file on kiwi. Unlike photo_library_service.py
+    # above, this service is the sole writer to its own DB (no cross-process
+    # writer to share group-write access with), so it needs none of that
+    # section's photo-library-group/setgid/ACL machinery — plain per-service
+    # defaults, like search-service/weather-service/orientation-service.
+
+    - name: Ensure photo-prefs-service directory exists
+      ansible.builtin.file:
+        path: "{{ photo_prefs_service_dir }}"
+        state: directory
+        owner: "{{ photo_prefs_service_user }}"
+        group: "{{ photo_prefs_service_user }}"
+        mode: "0755"
+
+    - name: Install photo-prefs-service Python dependencies
+      ansible.builtin.pip:
+        name:
+          - fastapi
+          - "uvicorn[standard]"
+        extra_args: --break-system-packages
+
+    - name: Deploy photo_prefs_service.py
+      ansible.builtin.copy:
+        src: ../photo_prefs_service.py
+        dest: "{{ photo_prefs_service_dir }}/photo_prefs_service.py"
+        owner: "{{ photo_prefs_service_user }}"
+        group: "{{ photo_prefs_service_user }}"
+        mode: "0644"
+      notify: restart photo-prefs-service
+
+    - name: Install photo-prefs-service systemd unit
+      ansible.builtin.template:
+        src: templates/photo-prefs-service.service.j2
+        dest: /etc/systemd/system/photo-prefs-service.service
+        mode: "0644"
+      notify: restart photo-prefs-service
+
+    - name: Enable and start photo-prefs-service
+      ansible.builtin.systemd:
+        name: photo-prefs-service
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    # --- NFS export of the photo library for kiwi's slideshow -------------
+
+    - name: Install NFS server utilities
+      ansible.builtin.dnf:
+        name: nfs-utils
+        state: present
+
+    - name: Export {{ nfs_export_path }} read-only to {{ nfs_export_client }}
+      ansible.builtin.lineinfile:
+        path: /etc/exports
+        line: "{{ nfs_export_path }} {{ nfs_export_client }}(ro,sync,no_subtree_check)"
+        create: true
+      notify: reexport nfs
+
+    - name: Enable and start nfs-server
+      ansible.builtin.systemd:
+        name: nfs-server
+        enabled: true
+        state: started
+
+    - name: Open firewall for NFS
+      ansible.posix.firewalld:
+        service: nfs
+        permanent: true
+        state: enabled
+        immediate: true
+
   handlers:
     - name: restart llama-server
       ansible.builtin.systemd:
@@ -485,3 +1192,49 @@
         name: weather-service
         daemon_reload: true
         state: restarted
+
+    - name: restart image-service
+      ansible.builtin.systemd:
+        name: image-service
+        daemon_reload: true
+        state: restarted
+
+    - name: restart scene-service
+      ansible.builtin.systemd:
+        name: scene-service
+        daemon_reload: true
+        state: restarted
+
+    - name: restart orientation-service
+      ansible.builtin.systemd:
+        name: orientation-service
+        daemon_reload: true
+        state: restarted
+
+    - name: restart laya-service
+      ansible.builtin.systemd:
+        name: laya-service
+        daemon_reload: true
+        state: restarted
+
+    - name: restart playground
+      ansible.builtin.systemd:
+        name: playground
+        daemon_reload: true
+        state: restarted
+
+    - name: restart photo-library-service
+      ansible.builtin.systemd:
+        name: photo-library-service
+        daemon_reload: true
+        state: restarted
+
+    - name: restart photo-prefs-service
+      ansible.builtin.systemd:
+        name: photo-prefs-service
+        daemon_reload: true
+        state: restarted
+
+    - name: reexport nfs
+      ansible.builtin.command: exportfs -ra
+      changed_when: true

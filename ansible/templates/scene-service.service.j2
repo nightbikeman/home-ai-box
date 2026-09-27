@@ -1,0 +1,15 @@
+[Unit]
+Description=Scene classification service for the voice assistant
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{ scene_service_dir }}
+ExecStart=/usr/bin/python3 -m uvicorn scene_service:app --host 0.0.0.0 --port {{ scene_port }}
+Restart=always
+User={{ scene_service_user }}
+Group={{ scene_service_user }}
+
+[Install]
+WantedBy=multi-user.target

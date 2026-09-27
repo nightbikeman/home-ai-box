@@ -4,3 +4,4 @@ query.wav
 speech.wav
 speech.mp3
 voice_assistant.log
+ansible/files/*.onnx

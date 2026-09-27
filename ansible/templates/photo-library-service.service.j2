@@ -1,0 +1,21 @@
+[Unit]
+Description=Photo library query service for the voice assistant's slideshow consumer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{ photo_library_service_dir }}
+# Matches photo_scan.py's os.umask(0o002) — without this, systemd's default
+# UMask (0022) strips the group-write bit from any SQLite -wal/-shm sidecar
+# file this service creates/recreates, locking out steve's scanner (a
+# group member, not the owner) with "attempt to write a readonly database".
+# Confirmed live.
+UMask=0002
+ExecStart=/usr/bin/python3 -m uvicorn photo_library_service:app --host 0.0.0.0 --port {{ photo_library_port }}
+Restart=always
+User={{ photo_library_service_user }}
+Group={{ photo_library_group }}
+
+[Install]
+WantedBy=multi-user.target

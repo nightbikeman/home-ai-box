@@ -1,0 +1,15 @@
+[Unit]
+Description=Image classification / face recognition service for the voice assistant
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{ image_service_dir }}
+ExecStart=/usr/bin/python3 -m uvicorn image_service:app --host 0.0.0.0 --port {{ image_port }}
+Restart=always
+User={{ image_service_user }}
+Group={{ image_service_user }}
+
+[Install]
+WantedBy=multi-user.target

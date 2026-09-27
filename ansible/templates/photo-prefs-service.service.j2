@@ -1,0 +1,15 @@
+[Unit]
+Description=Photo preferences service (rotation/hidden/orientation-checked state for photo_slideshow)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{ photo_prefs_service_dir }}
+ExecStart=/usr/bin/python3 -m uvicorn photo_prefs_service:app --host 0.0.0.0 --port {{ photo_prefs_port }}
+Restart=always
+User={{ photo_prefs_service_user }}
+Group={{ photo_prefs_service_user }}
+
+[Install]
+WantedBy=multi-user.target
