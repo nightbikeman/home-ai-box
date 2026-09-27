@@ -1,0 +1,1043 @@
+openapi: 3.1.0
+info:
+  title: Voice Assistant Backend Services
+  version: "1.0.0"
+  description: >
+    Combined reference for every backend service voice_assistant.py (and its
+    companion tester pages) talk to on the Fedora inference box — see
+    ansible/backend.yml, which is the source of truth for how each of these
+    is deployed. Each service is an independent process on its own port, so
+    this single document uses a per-path `servers` override rather than one
+    global server — OpenAPI has no first-class notion of "one spec, many
+    hosts."
+
+    Seven of these (search, weather, image, scene, orientation,
+    photo-library, photo-prefs) are this project's own FastAPI services;
+    their request schemas here were cross-checked against each service's
+    live auto-generated schema at `/openapi.json`, but their *response*
+    schemas are hand-written (FastAPI can't infer them since none of these
+    endpoints declare a Pydantic response_model — they just return plain
+    dicts). The other four (TTS, STT, LLM, Laya) are third-party servers
+    (openedai-speech, whisper.cpp, llama.cpp, laya-serve) this project
+    deploys but doesn't author — their entries here are hand-written from
+    what voice_assistant.py/services_playground.html actually send, plus
+    each server's own source (checked directly on the box for whisper.cpp's
+    accepted parameters, and for Laya's actual /v1/systemone response shape,
+    which its own docs never publish).
+
+    Replace `192.168.1.109` (the `host` server variable, matching this
+    project's FEDORA_HOST convention) with your box's LAN IP if different.
+  contact:
+    name: assitant repo
+tags:
+  - name: search
+    description: search-service (search_service.py) — port 8090
+  - name: weather
+    description: weather-service (weather_service.py) — port 8091
+  - name: image
+    description: image-service (image_service.py) — port 8092
+  - name: scene
+    description: scene-service (scene_service.py) — port 8093
+  - name: orientation
+    description: orientation-service (orientation_service.py) — port 8096
+  - name: photo-library
+    description: >-
+      photo-library-service (photo_library_service.py) — port 8095.
+      Read-only over the database photo_scan.py/video_scan.py (CLI tools,
+      run manually by steve — not HTTP services, no entry here) populate.
+  - name: photo-prefs
+    description: >-
+      photo-prefs-service (photo_prefs_service.py) — port 8098. Read-write;
+      centralizes photo_slideshow's per-photo rotation override/hidden/
+      orientation-checked state (see PHOTO_PREFS_SERVICE_SPEC.md at the
+      repo root). Deliberately independent of photo-library-service/
+      photo_library.db.
+  - name: laya
+    description: >-
+      laya-service (laya_service.py wrapping laya-serve, third-party —
+      laya-ai.com) — port 8097. Deployed but not wired into the voice
+      assistant — see CLAUDE.md's "Tool calling" section for why.
+  - name: tts
+    description: openedai-speech (Docker, third-party, OpenAI-compatible) — port 8000
+  - name: stt
+    description: whisper.cpp server (third-party) — port 8083
+  - name: llm
+    description: llama.cpp server (third-party, OpenAI-compatible chat completions) — port 8081
+
+paths:
+  /search:
+    servers:
+      - url: http://{host}:8090
+        variables: { host: { default: 192.168.1.109 } }
+    get:
+      tags: [search]
+      summary: Web search
+      description: Wraps DuckDuckGo HTML search via the `ddgs` package. No API key required.
+      operationId: search
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: { type: string, minLength: 1 }
+          description: Search query.
+        - name: n
+          in: query
+          required: false
+          schema: { type: integer, default: 3 }
+          description: Number of results to return.
+      responses:
+        "200":
+          description: Search results.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [query, results]
+                properties:
+                  query: { type: string }
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      required: [title, snippet, url]
+                      properties:
+                        title: { type: string }
+                        snippet:
+                          type: string
+                          description: Truncated to 200 chars (see MAX_SNIPPET_CHARS) to bound LLM prompt size.
+                        url: { type: string, format: uri }
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /weather:
+    servers:
+      - url: http://{host}:8091
+        variables: { host: { default: 192.168.1.109 } }
+    get:
+      tags: [weather]
+      summary: Current weather
+      description: >
+        Wraps Open-Meteo (geocoding + forecast), no API key required. Falls
+        back to DEFAULT_LOCATION ("Portishead") if `location` is omitted.
+      operationId: weather
+      parameters:
+        - name: location
+          in: query
+          required: false
+          schema: { type: string, default: "" }
+          description: Place name (not "City, Country" — only the part before the first comma is geocoded).
+      responses:
+        "200":
+          description: >
+            Either a resolved forecast, or a soft-fail `{"error": ...}` (HTTP
+            200, not a 4xx) when the location can't be geocoded.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [location, temperature_c, feels_like_c, condition, humidity_percent, wind_speed_kmh, today_high_c, today_low_c]
+                    properties:
+                      location: { type: string }
+                      temperature_c: { type: number }
+                      feels_like_c: { type: number }
+                      condition: { type: string, description: "Plain-English WMO weather code, e.g. \"overcast\"" }
+                      humidity_percent: { type: number }
+                      wind_speed_kmh: { type: number }
+                      today_high_c: { type: number }
+                      today_low_c: { type: number }
+                  - type: object
+                    required: [error]
+                    properties:
+                      error: { type: string }
+
+  /analyze:
+    servers:
+      - url: http://{host}:8092
+        variables: { host: { default: 192.168.1.109 } }
+    post:
+      tags: [image]
+      summary: Detect objects and recognize faces in an image
+      description: Runs YOLOv8n object detection and insightface face detection+recognition.
+      operationId: analyze
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [image]
+              properties:
+                image: { type: string, contentMediaType: image/jpeg, description: JPEG/PNG etc, max 8MB. }
+      responses:
+        "200":
+          description: Detected objects and faces.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [objects, faces]
+                properties:
+                  objects:
+                    type: array
+                    items: { $ref: "#/components/schemas/DetectedObject" }
+                  faces:
+                    type: array
+                    items: { $ref: "#/components/schemas/DetectedFace" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /enroll:
+    servers:
+      - url: http://{host}:8092
+        variables: { host: { default: 192.168.1.109 } }
+    post:
+      tags: [image]
+      summary: Enroll a known face
+      description: >
+        Each submitted image must contain exactly one detected face (0 or
+        >1 is rejected as ambiguous). Atomic per request — if any image in
+        the batch fails, none of it is saved.
+      operationId: enroll
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [name, images]
+              properties:
+                name:
+                  type: string
+                  pattern: '^[A-Za-z0-9_\- ]{1,64}$'
+                images:
+                  type: array
+                  items: { type: string, contentMediaType: image/jpeg }
+      responses:
+        "200":
+          description: Enrollment result.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name, embeddings_added, embeddings_total]
+                properties:
+                  name: { type: string }
+                  embeddings_added: { type: integer }
+                  embeddings_total: { type: integer }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /enrollments:
+    servers:
+      - url: http://{host}:8092
+        variables: { host: { default: 192.168.1.109 } }
+    get:
+      tags: [image]
+      summary: List enrolled people
+      operationId: listEnrollments
+      responses:
+        "200":
+          description: Known people and how many photos each has.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [people]
+                properties:
+                  people:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, embeddings]
+                      properties:
+                        name: { type: string }
+                        embeddings: { type: integer }
+
+  /enrollments/{name}:
+    servers:
+      - url: http://{host}:8092
+        variables: { host: { default: 192.168.1.109 } }
+    delete:
+      tags: [image]
+      summary: Delete a person's enrollment
+      operationId: deleteEnrollment
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name, deleted]
+                properties:
+                  name: { type: string }
+                  deleted: { type: boolean, enum: [true] }
+        "404":
+          description: No enrollment for that name.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorDetail" }
+
+  /classify:
+    servers:
+      - url: http://{host}:8093
+        variables: { host: { default: 192.168.1.109 } }
+    post:
+      tags: [scene]
+      summary: Classify the scene depicted in an image
+      description: >
+        ResNet18 trained on Places365 (365 scene categories — beach,
+        mountain, forest, bus_station/indoor, etc), run via ONNX Runtime.
+        Returns the top 5 predictions, most confident first.
+      operationId: classify
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [image]
+              properties:
+                image: { type: string, contentMediaType: image/jpeg, description: JPEG/PNG etc, max 8MB. }
+      responses:
+        "200":
+          description: Top-5 scene predictions.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scenes]
+                properties:
+                  scenes:
+                    type: array
+                    items:
+                      type: object
+                      required: [label, confidence]
+                      properties:
+                        label: { type: string, description: 'Places365 category, e.g. "beach" or "bus_station/indoor".' }
+                        confidence: { type: number, format: float, minimum: 0, maximum: 1 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /classify-orientation:
+    servers:
+      - url: http://{host}:8096
+        variables: { host: { default: 192.168.1.109 } }
+    post:
+      tags: [orientation]
+      summary: Detect an image's rotation relative to upright
+      description: >
+        swsl_resnext50_32x4d (ternaus/check_orientation, Apache-2.0) trained
+        on OpenImages, run via ONNX Runtime. `rotation_degrees` is how far
+        counter-clockwise the input's content is rotated relative to
+        upright — not an instruction to rotate it that way; correcting the
+        image means rotating it clockwise by that amount. Deliberately does
+        not apply EXIF auto-rotation itself (unlike /analyze and /classify)
+        — it exists to judge raw, undecoded pixels for images/frames that
+        have no usable EXIF of their own.
+      operationId: classifyOrientation
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [image]
+              properties:
+                image: { type: string, contentMediaType: image/jpeg, description: JPEG/PNG etc, max 8MB. }
+      responses:
+        "200":
+          description: Predicted rotation.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rotation_degrees, confidence]
+                properties:
+                  rotation_degrees: { type: integer, enum: [0, 90, 180, 270] }
+                  confidence: { type: number, format: float, minimum: 0, maximum: 1 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /photos:
+    servers:
+      - url: http://{host}:8095
+        variables: { host: { default: 192.168.1.109 } }
+    get:
+      tags: [photo-library]
+      summary: List photos matching a category
+      description: >
+        Reserved category values: "face"/"faces" matches any detected face
+        regardless of recognition; "unknown_face"/"unknown_faces" narrows
+        that to faces with no recognized name — the candidate feed for
+        face_review.html's enrollment workflow. Any other value is matched
+        as a literal Places365 scene label, COCO object class, or enrolled
+        person's name (case-insensitive). face_review.html's internal
+        "permanently ignore this face" sentinel name is excluded from
+        literal-name matches, so it can't be browsed as if it were a real
+        enrolled person.
+      operationId: listPhotos
+      parameters:
+        - name: category
+          in: query
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, default: 50, minimum: 1, maximum: 500 }
+        - name: offset
+          in: query
+          required: false
+          schema: { type: integer, default: 0, minimum: 0 }
+          description: Ignored in practice when random=true — see random's own description.
+        - name: random
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+          description: >
+            ORDER BY RANDOM() under the hood, which reshuffles the whole
+            result set on every call — pairing this with offset for
+            pagination is unsound (each call is an independent random
+            sample, not a stable page you can walk through with offset).
+      responses:
+        "200":
+          description: Matching photos.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [photos, count]
+                properties:
+                  photos:
+                    type: array
+                    items: { $ref: "#/components/schemas/MediaItem" }
+                  count: { type: integer, description: Number of items in this response, not a total across pages. }
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /photos/faces:
+    servers:
+      - url: http://{host}:8095
+        variables: { host: { default: 192.168.1.109 } }
+    get:
+      tags: [photo-library]
+      summary: Face detections (with position) recorded for one photo
+      description: >
+        Every face tag recorded for the given photo, including unresolved
+        ones (label: null) — not restricted to recognized people. Photos
+        only; there's no video equivalent (see /videos' description for
+        why a single stored position per video-person would be misleading).
+      operationId: listPhotoFaces
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema: { type: string, minLength: 1 }
+          description: relative_path exactly as returned by /photos' "path" field.
+      responses:
+        "200":
+          description: This photo's face detections — empty array if it has none, which is not an error.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [faces]
+                properties:
+                  faces:
+                    type: array
+                    items: { $ref: "#/components/schemas/StoredFace" }
+        "404":
+          description: No photo recorded for that path.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorDetail" }
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /categories:
+    servers:
+      - url: http://{host}:8095
+        variables: { host: { default: 192.168.1.109 } }
+    get:
+      tags: [photo-library]
+      summary: Every scene/object/face category, with a photo count each
+      description: >
+        label: null under "face" means an unresolved (detected but not
+        recognized) face — same face_review.html-related sentinel exclusion
+        as /photos.
+      operationId: listCategories
+      responses:
+        "200":
+          description: Category breakdown.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scene, object, face]
+                properties:
+                  scene: { type: array, items: { $ref: "#/components/schemas/CategoryBucket" } }
+                  object: { type: array, items: { $ref: "#/components/schemas/CategoryBucket" } }
+                  face: { type: array, items: { $ref: "#/components/schemas/CategoryBucket" } }
+
+  /videos:
+    servers:
+      - url: http://{host}:8095
+        variables: { host: { default: 192.168.1.109 } }
+    get:
+      tags: [photo-library]
+      summary: List videos matching a category
+      description: >
+        Same reserved category values and semantics as /photos. A video's
+        tags are the union of every classified frame's tags (see
+        video_scan.py's build_video_tags, which merges by max confidence
+        per label) — a video with a face recognized in only one of its
+        sampled frames still matches that person's name here, same as
+        /photos matching on a single detection.
+      operationId: listVideos
+      parameters:
+        - name: category
+          in: query
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, default: 50, minimum: 1, maximum: 500 }
+        - name: offset
+          in: query
+          required: false
+          schema: { type: integer, default: 0, minimum: 0 }
+          description: Ignored in practice when random=true — see /photos' random parameter for why.
+        - name: random
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Matching videos.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [videos, count]
+                properties:
+                  videos:
+                    type: array
+                    items: { $ref: "#/components/schemas/MediaItem" }
+                  count: { type: integer, description: Number of items in this response, not a total across pages. }
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /video-categories:
+    servers:
+      - url: http://{host}:8095
+        variables: { host: { default: 192.168.1.109 } }
+    get:
+      tags: [photo-library]
+      summary: Every scene/object/face category, with a video count each
+      description: Same shape and semantics as /categories, over video tags instead of photo tags.
+      operationId: listVideoCategories
+      responses:
+        "200":
+          description: Category breakdown.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scene, object, face]
+                properties:
+                  scene: { type: array, items: { $ref: "#/components/schemas/CategoryBucket" } }
+                  object: { type: array, items: { $ref: "#/components/schemas/CategoryBucket" } }
+                  face: { type: array, items: { $ref: "#/components/schemas/CategoryBucket" } }
+
+  /prefs:
+    servers:
+      - url: http://{host}:8098
+        variables: { host: { default: 192.168.1.109 } }
+    get:
+      tags: [photo-prefs]
+      summary: Every non-default preference row, bulk
+      description: >
+        No pagination — bounded by library size (order 57k photos max;
+        today's real data is ~740KB as JSON, see seed_data/photo_prefs_seed.json).
+      operationId: getAllPrefs
+      responses:
+        "200":
+          description: Bulk preferences.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PrefsBulk" }
+
+  /prefs/import:
+    servers:
+      - url: http://{host}:8098
+        variables: { host: { default: 192.168.1.109 } }
+    post:
+      tags: [photo-prefs]
+      summary: Bulk upsert/merge preferences
+      description: >
+        Body shape identical to GET /prefs's response. A merge, not a
+        replace-everything operation — for any path mentioned, only the
+        fields actually present for it in this call (in rotations/hidden/
+        oriented) are set; anything not mentioned for that path is left as
+        it already was (or default, if new). Used once to load
+        seed_data/photo_prefs_seed.json; also generally useful for any
+        future bulk restore.
+      operationId: importPrefs
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PrefsBulk" }
+      responses:
+        "200":
+          description: Import result.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [imported]
+                properties:
+                  imported: { type: integer, description: Number of distinct paths touched by this call. }
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /prefs/{relative_path}:
+    servers:
+      - url: http://{host}:8098
+        variables: { host: { default: 192.168.1.109 } }
+    get:
+      tags: [photo-prefs]
+      summary: One photo's preferences
+      description: All defaults (not a 404) if the path has no row.
+      operationId: getOnePref
+      parameters:
+        - name: relative_path
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+          description: Same relative-path scheme as photo-library-service's MediaItem.path.
+      responses:
+        "200":
+          description: This path's preferences.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PrefsItem" }
+    patch:
+      tags: [photo-prefs]
+      summary: Partial upsert of one photo's preferences
+      description: >
+        Body may include any subset of {rotation_degrees, hidden, oriented}
+        — only the given fields change; creates the row if absent. An
+        explicit `"rotation_degrees": null` clears the override (distinct
+        from omitting the field entirely, which leaves it unchanged).
+      operationId: patchOnePref
+      parameters:
+        - name: relative_path
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rotation_degrees: { type: [integer, "null"], enum: [0, 90, 180, 270, null] }
+                hidden: { type: boolean }
+                oriented: { type: boolean }
+      responses:
+        "200":
+          description: This path's preferences after the update.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PrefsItem" }
+        "422":
+          $ref: "#/components/responses/ValidationError"
+    delete:
+      tags: [photo-prefs]
+      summary: Clear one photo's preferences entirely
+      description: Full reset to defaults — un-hide, un-rotate, un-mark-oriented.
+      operationId: deleteOnePref
+      parameters:
+        - name: relative_path
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      responses:
+        "200":
+          description: Defaults, confirming the row is cleared.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PrefsItem" }
+
+  /v1/systemone:
+    servers:
+      - url: http://{host}:8097
+        variables: { host: { default: 192.168.1.109 } }
+    post:
+      tags: [laya]
+      summary: Classify/route text via Laya AI's decision model (Jev-compatible)
+      description: >
+        Wraps laya-serve (via laya_service.py). Evaluated as a replacement
+        for voice_assistant.py's FORCE_TOOL_PATTERNS regex and rejected —
+        see CLAUDE.md's "Tool calling" section. services_playground.html's
+        Laya tab sends the same web_search/get_weather/none classification
+        question voice_assistant.py would have. Response shape confirmed
+        empirically (laya-ai.com's own docs never publish it) via
+        laya_benchmark.py.
+      operationId: layaSystemOne
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [state, questions]
+              properties:
+                state:
+                  type: object
+                  description: >-
+                    Arbitrary context; this project sends {"body": "<user utterance>"}.
+                questions:
+                  type: object
+                  description: >-
+                    Map of question-name -> {type, instructions, criteria}.
+                    This project sends one "tool_choice" question of type
+                    "choice" whose criteria keys are web_search/get_weather/none.
+      responses:
+        "200":
+          description: Classification result.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  model: { type: string }
+                  answers:
+                    type: object
+                    properties:
+                      tool_choice:
+                        type: object
+                        properties:
+                          type: { type: string }
+                          choice: { type: string, description: The chosen criteria key. }
+                          probabilities:
+                            type: object
+                            additionalProperties: { type: number, format: float }
+                          confidence: { type: number, format: float }
+                          answer_confidence: { type: number, format: float }
+                  usage:
+                    type: object
+                    properties:
+                      input_tokens: { type: integer }
+                      output_tokens: { type: integer }
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /v1/audio/speech:
+    servers:
+      - url: http://{host}:8000
+        variables: { host: { default: 192.168.1.109 } }
+    post:
+      tags: [tts]
+      summary: Text to speech
+      description: >
+        openedai-speech's OpenAI-compatible TTS endpoint, backed by Piper
+        (see ansible/templates/voice_to_speaker.yaml.j2). Only `model:
+        "tts-1"` with `voice` one of alloy/echo/fable/onyx/nova/shimmer is
+        guaranteed to work on this deployment — those are the voices whose
+        underlying Piper models are actually downloaded by backend.yml's
+        "Download Piper voices" task. Other voice names in
+        voice_to_speaker.yaml.j2 (e.g. "echo-alt", anything under
+        "tts-1-hd"/xtts) reference models this project doesn't provision and
+        will error. voice_assistant.py itself only ever requests `alloy`.
+      operationId: textToSpeech
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model, voice, input]
+              properties:
+                model: { type: string, enum: [tts-1], default: tts-1 }
+                voice: { type: string, enum: [alloy, echo, fable, onyx, nova, shimmer], default: alloy }
+                input: { type: string, description: Text to speak. }
+                response_format: { type: string, enum: [wav, mp3, opus, aac, flac], default: wav, description: voice_assistant.py always requests wav (Piper's native format, avoiding a transcode round trip). }
+      responses:
+        "200":
+          description: Raw audio bytes.
+          content:
+            audio/wav: { schema: { type: string, contentMediaType: audio/wav, format: binary } }
+            audio/mpeg: { schema: { type: string, contentMediaType: audio/mpeg, format: binary } }
+
+  /inference:
+    servers:
+      - url: http://{host}:8083
+        variables: { host: { default: 192.168.1.109 } }
+    post:
+      tags: [stt]
+      summary: Transcribe audio
+      description: >
+        whisper.cpp server's native endpoint — deliberately *not* the
+        OpenAI-style `/v1/audio/transcriptions` path (see CLAUDE.md). Only
+        `file` and `response_format` are used by voice_assistant.py; the
+        other fields below are accepted by whisper.cpp's server but unused
+        by this project, listed here for completeness (confirmed against
+        the actual server.cpp source deployed on the box).
+      operationId: transcribe
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, contentMediaType: audio/wav, description: WAV audio (voice_assistant.py records at plughw:0,0 and posts the file as-is). }
+                response_format: { type: string, enum: [json, text, srt, vtt], default: json }
+                language: { type: string, description: 'ISO 639-1 code, e.g. "en". Omit for auto-detect.' }
+                translate: { type: string, enum: ["true", "false"], description: Translate to English instead of transcribing in the source language. }
+      responses:
+        "200":
+          description: Transcription. Shape depends on response_format.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [text]
+                properties:
+                  text: { type: string }
+            text/plain:
+              schema: { type: string }
+
+  /v1/chat/completions:
+    servers:
+      - url: http://{host}:8081
+        variables: { host: { default: 192.168.1.109 } }
+    post:
+      tags: [llm]
+      summary: Chat completion (Qwen3 1.7B via llama-server)
+      description: >
+        Standard OpenAI-compatible chat completions, including function
+        (tool) calling. Qwen3 has a "thinking mode" suppressed via
+        `/no_think` in SYSTEM_PROMPT — see CLAUDE.md's "Tool calling"
+        section for the (substantial) reliability caveats this project
+        works around when forcing tool use. `stream: true` returns
+        `text/event-stream` SSE chunks terminated by a literal `data:
+        [DONE]` line, each chunk shaped like the non-streaming response
+        below but with `delta` instead of `message`.
+      operationId: chatCompletion
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [messages]
+              properties:
+                messages:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      role: { type: string, enum: [system, user, assistant, tool] }
+                      content: { type: string }
+                stream: { type: boolean, default: false }
+                tools:
+                  type: array
+                  description: OpenAI-style function tool definitions (see TOOLS in voice_assistant.py).
+                  items: { type: object }
+                tool_choice:
+                  description: '"auto", "required", "none", or {"type": "function", "function": {"name": "..."}}.'
+                  oneOf:
+                    - { type: string }
+                    - { type: object }
+                max_tokens:
+                  type: integer
+                  default: 400
+                  description: Bounds worst-case generation time — see CLAUDE.md's 25-minute-runaway-generation incident.
+      responses:
+        "200":
+          description: Non-streaming response shape (stream=false); see description for the SSE shape when streaming.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  choices:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        message:
+                          type: object
+                          properties:
+                            role: { type: string }
+                            content: { type: [string, "null"] }
+                            tool_calls:
+                              type: array
+                              items:
+                                type: object
+                                properties:
+                                  id: { type: string }
+                                  function:
+                                    type: object
+                                    properties:
+                                      name: { type: string }
+                                      arguments: { type: string, description: JSON-encoded arguments. }
+
+  /health:
+    servers:
+      - url: http://{host}:8083
+        variables: { host: { default: 192.168.1.109 } }
+        description: whisper-server
+      - url: http://{host}:8081
+        variables: { host: { default: 192.168.1.109 } }
+        description: llama-server
+    get:
+      tags: [stt, llm]
+      summary: Health check (whisper-server and llama-server both expose this, identically)
+      description: >
+        Both whisper.cpp and llama.cpp servers expose a trivial /health at
+        their respective ports (8083 and 8081) with the same shape — listed
+        once here with both servers rather than as two path items, since
+        OpenAPI's `paths` map can't hold the same literal path twice.
+      operationId: backendHealth
+      responses:
+        "200":
+          description: Server status.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }
+
+components:
+  schemas:
+    DetectedObject:
+      type: object
+      required: [label, confidence, box]
+      properties:
+        label: { type: string, description: One of the 80 COCO class names. }
+        confidence: { type: number, format: float, minimum: 0, maximum: 1 }
+        box:
+          type: array
+          description: "[x1, y1, x2, y2] in original-image pixel coordinates."
+          items: { type: number }
+          minItems: 4
+          maxItems: 4
+    DetectedFace:
+      type: object
+      required: [name, confidence, box]
+      properties:
+        name:
+          type: [string, "null"]
+          description: Enrolled person's name, or null if unrecognized (not an error).
+        confidence: { type: number, format: float, minimum: 0, maximum: 1, description: Cosine similarity against the best-matching enrolled embedding. }
+        box:
+          type: array
+          items: { type: number }
+          minItems: 4
+          maxItems: 4
+    ErrorDetail:
+      type: object
+      properties:
+        detail: { type: string }
+    MediaItem:
+      type: object
+      required: [path, filename]
+      properties:
+        path: { type: string, description: Relative path under the scanned root (photos_root) — not a full filesystem path. }
+        filename: { type: string }
+    StoredFace:
+      type: object
+      required: [label, confidence, box]
+      properties:
+        label:
+          type: [string, "null"]
+          description: Enrolled person's name, or null if unrecognized (not an error) — same semantics as DetectedFace.name.
+        confidence: { type: number, format: float, minimum: 0, maximum: 1 }
+        box:
+          type: [array, "null"]
+          description: >
+            [x1, y1, x2, y2] in original-image pixel coordinates — same
+            shape as DetectedFace.box, recorded by photo_scan.py at scan
+            time. Null if this photo was scanned before box recording was
+            added (adding the column doesn't retroactively compute
+            anything for already-written rows); a rescan populates it.
+          items: { type: number }
+          minItems: 4
+          maxItems: 4
+    CategoryBucket:
+      type: object
+      required: [label, count]
+      properties:
+        label:
+          type: [string, "null"]
+          description: Only null under the "face" bucket, meaning an unresolved face — never null for scene/object.
+        count: { type: integer, description: Number of distinct matching photos/videos. }
+    PrefsItem:
+      type: object
+      required: [rotation_degrees, hidden, oriented]
+      properties:
+        rotation_degrees:
+          type: [integer, "null"]
+          enum: [0, 90, 180, 270, null]
+          description: Clockwise degrees to display upright; null = no override.
+        hidden: { type: boolean }
+        oriented: { type: boolean, description: Whether orientation-service has already been asked about this path. }
+    PrefsBulk:
+      type: object
+      required: [rotations, hidden, oriented]
+      properties:
+        rotations:
+          type: object
+          additionalProperties: { type: integer, enum: [0, 90, 180, 270] }
+          description: relative_path -> rotation override, only for paths with one set.
+        hidden:
+          type: array
+          items: { type: string }
+        oriented:
+          type: array
+          items: { type: string }
+
+  responses:
+    BadRequest:
+      description: Invalid input (bad image, wrong face count, oversized upload, etc).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorDetail" }
+    ValidationError:
+      description: Request didn't match the expected shape (missing/malformed field).
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              detail:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    loc: { type: array, items: { type: string } }
+                    msg: { type: string }
+                    type: { type: string }

@@ -1,0 +1,1228 @@
+<!doctype html>
+<!--
+  Local dev tool: one page, one tab per backend service on the Fedora
+  inference box (see ansible/backend.yml / openapi.yaml). Not deployed
+  anywhere — open directly in a browser on the same LAN as that box.
+
+  Companion to image_service_test.html / image_service_enroll.html (whose
+  detect/enroll logic this page reuses, verbatim in approach, under
+  tab-prefixed element IDs so everything can share one page).
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>services playground</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: system-ui, sans-serif;
+    max-width: 900px;
+    margin: 2rem auto;
+    padding: 0 1rem;
+    line-height: 1.4;
+  }
+  h1 { font-size: 1.3rem; }
+  h3 { font-size: 1rem; margin: 0.5rem 0; }
+  .row { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin: 0.5rem 0; }
+  input[type=text], input[type=number], textarea, select {
+    padding: 0.4rem; font: inherit; border-radius: 4px; border: 1px solid #999;
+  }
+  input[type=text], textarea { flex: 1; min-width: 180px; }
+  button { padding: 0.5rem 1rem; font: inherit; cursor: pointer; }
+  button.secondary { background: none; }
+  button:disabled { cursor: default; opacity: 0.5; }
+  .hint { font-size: 0.85rem; opacity: 0.75; }
+  .status { min-height: 1.4em; font-weight: 600; display: inline-block; }
+  .status.error { color: #d32f2f; }
+  pre {
+    background: rgba(128,128,128,0.1);
+    padding: 0.75rem;
+    overflow-x: auto;
+    border-radius: 6px;
+    white-space: pre-wrap;
+  }
+
+  .tab-bar { display: flex; gap: 0.2rem; flex-wrap: wrap; border-bottom: 1px solid rgba(128,128,128,0.3); margin: 1rem 0; }
+  .tab-btn {
+    background: none; border: none; border-bottom: 2px solid transparent;
+    padding: 0.5rem 0.7rem; cursor: pointer; font: inherit; opacity: 0.65;
+  }
+  .tab-btn.active { border-bottom-color: #2979ff; opacity: 1; font-weight: 600; }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+
+  #dropzone-detect, #dropzone-enroll, #dropzone-scene, #dropzone-orientation {
+    border: 2px dashed #888; border-radius: 8px; padding: 1.5rem;
+    text-align: center; color: #888; margin: 0.75rem 0;
+  }
+  .dropzone.drag { border-color: #2979ff; color: #2979ff; }
+
+  canvas { max-width: 100%; height: auto; border: 1px solid #ccc; display: block; margin-top: 0.5rem; }
+  #editorCanvas-enroll { touch-action: none; cursor: crosshair; }
+
+  .legend span { display: inline-block; margin-right: 1rem; }
+  .legend .swatch { display: inline-block; width: 0.9em; height: 0.9em; border-radius: 2px; margin-right: 0.3em; vertical-align: middle; }
+
+  .thumb-list { display: flex; flex-wrap: wrap; gap: 0.6rem; margin: 0.75rem 0; }
+  .thumb { position: relative; }
+  .thumb img { width: 80px; height: 80px; object-fit: cover; border-radius: 4px; display: block; border: 1px solid #ccc; }
+  .thumb button {
+    position: absolute; top: -8px; right: -8px; width: 22px; height: 22px; padding: 0;
+    border-radius: 50%; border: none; background: #d32f2f; color: #fff; line-height: 1; font-size: 14px;
+  }
+
+  ul.list { list-style: none; padding: 0; }
+  ul.list li {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 0.4rem 0.2rem; border-bottom: 1px solid rgba(128,128,128,0.25);
+  }
+  ul.list li.empty { color: #888; border-bottom: none; }
+  ul.list button { padding: 0.25rem 0.6rem; font-size: 0.85rem; }
+
+  .bar-row { display: flex; align-items: center; gap: 0.5rem; margin: 0.3rem 0; }
+  .bar-label { min-width: 160px; font-size: 0.9rem; }
+  .bar-track { flex: 1; background: rgba(128,128,128,0.15); border-radius: 4px; height: 1.1rem; overflow: hidden; }
+  .bar-fill { background: #2979ff; height: 100%; }
+  .bar-pct { min-width: 3.2em; text-align: right; font-size: 0.85rem; }
+
+  .result-card { padding: 0.5rem 0; border-bottom: 1px solid rgba(128,128,128,0.2); }
+
+  #chatLog { max-height: 400px; overflow-y: auto; border: 1px solid rgba(128,128,128,0.3); border-radius: 6px; padding: 0.5rem; margin: 0.5rem 0; }
+  .chat-msg { padding: 0.3rem 0; }
+  .chat-user { }
+  .chat-assistant { color: inherit; }
+
+  #swagger-ui { background: #fff; border-radius: 6px; overflow: hidden; }
+</style>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css">
+</head>
+<body>
+<h1>services playground</h1>
+<nav><a href="face_review.html">enroll unknown faces from the library &rarr;</a></nav>
+<div class="row">
+  <label for="hostInput">Fedora box host:</label>
+  <input type="text" id="hostInput" value="192.168.1.109" style="max-width:160px">
+  <span class="hint">used to build every service URL below (host:port)</span>
+</div>
+
+<nav class="tab-bar">
+  <button class="tab-btn active" data-tab="search">Search</button>
+  <button class="tab-btn" data-tab="weather">Weather</button>
+  <button class="tab-btn" data-tab="laya">Laya</button>
+  <button class="tab-btn" data-tab="prefs">Photo Prefs</button>
+  <button class="tab-btn" data-tab="detect">Detect</button>
+  <button class="tab-btn" data-tab="enroll">Enroll</button>
+  <button class="tab-btn" data-tab="scene">Scene</button>
+  <button class="tab-btn" data-tab="orientation">Orientation</button>
+  <button class="tab-btn" data-tab="tts">TTS</button>
+  <button class="tab-btn" data-tab="stt">STT</button>
+  <button class="tab-btn" data-tab="llm">Chat</button>
+  <button class="tab-btn" data-tab="api">API</button>
+</nav>
+
+<!-- ================= SEARCH ================= -->
+<section class="tab-panel active" data-panel="search">
+  <p class="hint">
+    GET /search — search-service, port 8090. A thin proxy over DuckDuckGo
+    web search (via <code>ddgs</code>, no API key needed) — returns a small
+    list of {title, url, snippet} results. This is the <code>web_search</code>
+    tool voice_assistant.py calls for current-events/fact questions the LLM
+    shouldn't answer from memory.
+  </p>
+  <div class="row">
+    <input type="text" id="searchQuery" placeholder="e.g. UK prime minister">
+    <input type="number" id="searchN" value="3" min="1" max="10" style="max-width:70px">
+    <button id="searchBtn">Search</button>
+    <span id="searchStatus" class="status"></span>
+  </div>
+  <div id="searchResults"></div>
+</section>
+
+<!-- ================= WEATHER ================= -->
+<section class="tab-panel" data-panel="weather">
+  <p class="hint">
+    GET /weather — weather-service, port 8091. Open-Meteo geocoding +
+    forecast, no API key needed. Leave the location blank to use the
+    default (Portishead, UK) — the same default voice_assistant.py's
+    <code>get_weather</code> tool falls back to when the user doesn't name
+    a place.
+  </p>
+  <div class="row">
+    <input type="text" id="weatherLocation" placeholder="location (blank = default)">
+    <button id="weatherBtn">Get Weather</button>
+    <span id="weatherStatus" class="status"></span>
+  </div>
+  <pre id="weatherResult"></pre>
+</section>
+
+<!-- ================= LAYA ================= -->
+<section class="tab-panel" data-panel="laya">
+  <p class="hint">
+    POST /v1/systemone — laya-service, port 8097 (Laya AI,
+    <a href="https://laya-ai.com/" target="_blank" rel="noopener">laya-ai.com</a>,
+    third-party, Apache-2.0). A local classification model that answers
+    typed routing/intent questions in a single forward pass, no text
+    generation — evaluated as a faster/smarter replacement for
+    voice_assistant.py's <code>FORCE_TOOL_PATTERNS</code> regex. It's
+    deployed, but <strong>not wired into the voice assistant</strong>: on
+    this box's CPU it validated too slow (p95 ~2.8s per call) and not
+    accurate enough (missed every <code>web_search</code> case in testing)
+    — see CLAUDE.md's "Tool calling" section for the full write-up. This
+    tab sends the exact same <code>web_search</code> /
+    <code>get_weather</code> / <code>none</code> classification question
+    voice_assistant.py would.
+  </p>
+  <div class="row">
+    <input type="text" id="layaText" placeholder="e.g. will it rain tomorrow?">
+    <button id="layaBtn">Classify</button>
+    <span id="layaStatus" class="status"></span>
+  </div>
+  <div id="layaBars" style="margin-top:0.75rem"></div>
+  <pre id="layaResult"></pre>
+</section>
+
+<!-- ================= PHOTO PREFS ================= -->
+<section class="tab-panel" data-panel="prefs">
+  <p class="hint">
+    GET/PATCH/DELETE /prefs/{path}, POST /prefs/import — photo-prefs-service,
+    port 8098. Centralizes <code>photo_slideshow</code>'s per-photo rotation
+    override, hidden flag, and whether orientation-service has already been
+    asked about a path — previously trapped in a local JSON file on kiwi,
+    now seeded here from real accumulated data (see
+    <code>PHOTO_PREFS_SERVICE_SPEC.md</code> at the repo root). Deliberately
+    independent of photo-library-service/<code>photo_library.db</code>.
+  </p>
+  <div class="row">
+    <button id="prefsSummaryBtn" class="secondary">Load summary (GET /prefs)</button>
+    <span id="prefsSummaryStatus" class="status"></span>
+  </div>
+  <p id="prefsSummary" class="hint"></p>
+
+  <h3>One photo</h3>
+  <div class="row">
+    <input type="text" id="prefsPath" placeholder="e.g. Caroline2/Pictures/August 2016/CIMG2991.JPG">
+    <button id="prefsGetBtn">Get</button>
+    <span id="prefsStatus" class="status"></span>
+  </div>
+  <div class="row">
+    <label for="prefsRotation">Rotation:</label>
+    <select id="prefsRotation">
+      <option value="">no override</option>
+      <option value="0">0°</option>
+      <option value="90">90°</option>
+      <option value="180">180°</option>
+      <option value="270">270°</option>
+    </select>
+    <label><input type="checkbox" id="prefsHidden"> Hidden</label>
+    <label><input type="checkbox" id="prefsOriented"> Oriented</label>
+  </div>
+  <div class="row">
+    <button id="prefsSaveBtn">Save (PATCH)</button>
+    <button id="prefsClearBtn" class="secondary">Clear (DELETE)</button>
+  </div>
+  <pre id="prefsResult"></pre>
+</section>
+
+<!-- ================= DETECT (image-service /analyze) ================= -->
+<section class="tab-panel" data-panel="detect">
+  <p class="hint">
+    POST /analyze — image-service, port 8092. Runs two models on one photo:
+    YOLOv8n (ONNX Runtime) for object detection, and insightface
+    (buffalo_s) for face detection + recognition against whoever's enrolled
+    in the Enroll tab. This is what <code>photo_scan.py</code> calls for
+    every photo in the library.
+  </p>
+  <div id="dropzone-detect" class="dropzone">Drop an image here, or click to choose one</div>
+  <input type="file" id="fileInput-detect" accept="image/*" style="display:none">
+  <div class="row">
+    <button id="analyzeBtn" disabled>Analyze</button>
+    <span id="analyzeStatus" class="status"></span>
+  </div>
+  <div class="legend">
+    <span><span class="swatch" style="background:#00c853"></span>object</span>
+    <span><span class="swatch" style="background:#2979ff"></span>known face</span>
+    <span><span class="swatch" style="background:#ff6d00"></span>unknown face</span>
+  </div>
+  <canvas id="canvas-detect"></canvas>
+  <pre id="analyzeJson"></pre>
+</section>
+
+<!-- ================= ENROLL (image-service /enroll) ================= -->
+<section class="tab-panel" data-panel="enroll">
+  <p class="hint">
+    POST /enroll, GET /enrollments, DELETE /enrollments/{name} —
+    image-service, port 8092. Manages the known-face embeddings (stored as
+    <code>.npz</code> files under <code>known_faces/</code>) that the
+    Detect tab and <code>photo_scan.py</code>/<code>video_scan.py</code>
+    match faces against — enroll someone here to have them recognized by
+    name elsewhere instead of showing up as "unknown".
+  </p>
+  <h3>Known people</h3>
+  <div class="row"><button id="refreshEnrollBtn" class="secondary">Refresh</button></div>
+  <ul id="enrollmentsList" class="list"></ul>
+
+  <h3>Enroll someone</h3>
+  <p class="hint">Enrolling 3&ndash;5 photos per person, with different angles/lighting, generally improves recognition &mdash; matching takes the best match across every stored photo.</p>
+  <div class="row">
+    <label for="enrollName">Name:</label>
+    <input type="text" id="enrollName" placeholder="e.g. Steve">
+  </div>
+  <div id="dropzone-enroll" class="dropzone">Drop photos here, or click to add (you can add several)</div>
+  <input type="file" id="fileInput-enroll" accept="image/*" multiple style="display:none">
+
+  <div id="editorSection-enroll" style="display:none">
+    <p id="pendingInfo-enroll" class="hint"></p>
+    <canvas id="editorCanvas-enroll"></canvas>
+    <div class="row">
+      <button id="addCropBtn-enroll">Add to enrollment</button>
+      <button id="clearSelectionBtn-enroll" class="secondary">Clear selection</button>
+      <button id="skipBtn-enroll" class="secondary">Skip this photo</button>
+    </div>
+    <p class="hint">Drag on the photo to select just one face if it has more than one in it. Leave unselected to use the whole photo.</p>
+  </div>
+
+  <div id="stagedList-enroll" class="thumb-list"></div>
+  <div class="row">
+    <button id="enrollBtn" disabled>Enroll</button>
+    <span id="enrollStatus" class="status"></span>
+  </div>
+</section>
+
+<!-- ================= SCENE ================= -->
+<section class="tab-panel" data-panel="scene">
+  <p class="hint">
+    POST /classify — scene-service, port 8093. ResNet18 trained on
+    Places365 (ONNX), classifying the overall place/setting a photo was
+    taken in (e.g. "beach", "kitchen", "forest road") rather than objects
+    within it — top 5 labels by confidence. Used by
+    <code>photo_scan.py</code>/<code>video_scan.py</code> to tag the
+    library by scene category.
+  </p>
+  <div id="dropzone-scene" class="dropzone">Drop an image here, or click to choose one</div>
+  <input type="file" id="fileInput-scene" accept="image/*" style="display:none">
+  <div class="row">
+    <button id="classifyBtn" disabled>Classify</button>
+    <span id="classifyStatus" class="status"></span>
+  </div>
+  <img id="scenePreview" style="max-width:100%; display:none; margin-top:0.5rem; border:1px solid #ccc">
+  <div id="sceneBars" style="margin-top:0.75rem"></div>
+</section>
+
+<!-- ================= ORIENTATION ================= -->
+<section class="tab-panel" data-panel="orientation">
+  <p class="hint">
+    POST /classify-orientation — orientation-service, port 8096
+    (ternaus/check_orientation, exported to ONNX). Predicts which of
+    0/90/180/270° a photo needs rotating to reach upright, for images/video
+    frames with no usable EXIF orientation tag of their own — deliberately
+    judges raw, undecoded pixels rather than pre-correcting first. Called
+    by <code>photo_scan.py</code>/<code>video_scan.py</code> as a fallback
+    when EXIF is missing or ambiguous. Preview is rotated clockwise by the
+    predicted amount to show the corrected result.
+  </p>
+  <div id="dropzone-orientation" class="dropzone">Drop an image here, or click to choose one</div>
+  <input type="file" id="fileInput-orientation" accept="image/*" style="display:none">
+  <div class="row">
+    <button id="orientationBtn" disabled>Detect orientation</button>
+    <span id="orientationStatus" class="status"></span>
+  </div>
+  <img id="orientationPreview" style="max-width:100%; display:none; margin-top:0.5rem; border:1px solid #ccc; transition: transform 0.3s ease">
+</section>
+
+<!-- ================= TTS ================= -->
+<section class="tab-panel" data-panel="tts">
+  <p class="hint">
+    POST /v1/audio/speech — openedai-speech (TTS), port 8000, a Docker
+    container this project deploys but doesn't author. OpenAI-compatible
+    text-to-speech backed by Piper voices — this is what
+    voice_assistant.py calls to speak its replies. Only these voices have
+    their Piper models actually deployed (default <code>alloy</code> maps
+    to <code>en_US-lessac-low</code>).
+  </p>
+  <div class="row">
+    <label for="ttsVoice">Voice:</label>
+    <select id="ttsVoice">
+      <option>alloy</option><option>echo</option><option>fable</option>
+      <option>onyx</option><option>nova</option><option>shimmer</option>
+    </select>
+  </div>
+  <textarea id="ttsText" rows="3" style="width:100%" placeholder="Text to speak"></textarea>
+  <div class="row">
+    <button id="ttsBtn">Speak</button>
+    <span id="ttsStatus" class="status"></span>
+  </div>
+  <audio id="ttsAudio" controls style="width:100%; margin-top:0.5rem; display:none"></audio>
+</section>
+
+<!-- ================= STT ================= -->
+<section class="tab-panel" data-panel="stt">
+  <p class="hint">
+    POST /inference — whisper-server, port 8083, a compiled whisper.cpp
+    binary this project deploys but doesn't author. Speech-to-text (model:
+    base.en-q5_1) via whisper.cpp's own endpoint, not the OpenAI-style
+    <code>/v1/audio/transcriptions</code> path — this is what
+    voice_assistant.py calls to transcribe what you said. Upload an audio
+    file, or record from your mic. Recorded audio is sent in the browser's
+    native format (usually webm/opus) &mdash; if transcription looks off,
+    try a plain WAV file instead.
+  </p>
+  <div class="row">
+    <input type="file" id="sttFile" accept="audio/*">
+    <button id="sttRecordBtn">&#9679; Record</button>
+    <button id="sttStopBtn" disabled>Stop</button>
+  </div>
+  <p id="sttMicWarning" class="hint" style="display:none">
+    Mic recording isn't available on this page: browsers only expose
+    microphone access on HTTPS or http://localhost, not plain
+    http://&lt;LAN IP&gt; like this page is served from. Either open this
+    page via an SSH tunnel (<code>ssh -L 8094:localhost:8094 &lt;user&gt;@192.168.1.109</code>,
+    then browse to http://localhost:8094) or use the file picker instead.
+  </p>
+  <audio id="sttPreview" controls style="display:none; width:100%; margin-top:0.5rem"></audio>
+  <div class="row">
+    <label for="sttLanguage">Language:</label>
+    <input type="text" id="sttLanguage" placeholder="auto" style="max-width:100px">
+    <button id="sttTranscribeBtn" disabled>Transcribe</button>
+    <span id="sttStatus" class="status"></span>
+  </div>
+  <pre id="sttResult"></pre>
+</section>
+
+<!-- ================= LLM CHAT ================= -->
+<section class="tab-panel" data-panel="llm">
+  <p class="hint">
+    POST /v1/chat/completions — llama-server, port 8081, a compiled
+    llama.cpp binary this project deploys but doesn't author. The same
+    OpenAI-compatible chat endpoint voice_assistant.py talks to, serving
+    Qwen3 1.7B CPU-only (this box has no GPU). Raw model chat, streamed
+    live &mdash; no tool-calling wired up here (voice_assistant.py's
+    web_search/get_weather tools aren't available in this tab), and
+    <code>/no_think</code> is injected to suppress Qwen3's thinking-mode
+    output (it otherwise silently burns the whole token budget on an
+    invisible &lt;think&gt; block).
+  </p>
+  <div id="chatLog"></div>
+  <div class="row">
+    <input type="text" id="chatInput" placeholder="Say something…">
+    <button id="chatSendBtn">Send</button>
+    <button id="chatResetBtn" class="secondary">Reset</button>
+  </div>
+  <span id="chatStatus" class="status"></span>
+</section>
+
+<!-- ================= API SPEC ================= -->
+<section class="tab-panel" data-panel="api">
+  <p class="hint">
+    openapi.yaml, served from this same static server &mdash; "Try it out"
+    sends requests straight from your browser to each service's real port.
+  </p>
+  <div id="swagger-ui"></div>
+</section>
+
+<script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-standalone-preset.js"></script>
+<script>
+// ---------------------------------------------------------------------
+// shared helpers
+// ---------------------------------------------------------------------
+function serviceUrl(port, path) {
+  const host = document.getElementById('hostInput').value.trim() || '192.168.1.109';
+  return `http://${host}:${port}${path}`;
+}
+
+async function fetchJson(resource, options) {
+  const resp = await fetch(resource, options);
+  const text = await resp.text();
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${text}`);
+  return text ? JSON.parse(text) : null;
+}
+
+function setStatus(el, text, isError = false) {
+  el.textContent = text;
+  el.classList.toggle('error', isError);
+}
+
+function escapeHtml(s) {
+  const div = document.createElement('div');
+  div.textContent = s;
+  return div.innerHTML;
+}
+
+// tab switching
+let swaggerInitialized = false;
+document.querySelectorAll('.tab-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+    btn.classList.add('active');
+    document.querySelector(`.tab-panel[data-panel="${btn.dataset.tab}"]`).classList.add('active');
+
+    // Lazy-init on first visit — some Swagger UI layout math misbehaves
+    // if run against a display:none container, so wait until the panel is
+    // actually visible.
+    if (btn.dataset.tab === 'api' && !swaggerInitialized) {
+      swaggerInitialized = true;
+      SwaggerUIBundle({
+        url: './openapi.yaml',
+        dom_id: '#swagger-ui',
+        presets: [SwaggerUIBundle.presets.apis, SwaggerUIStandalonePreset],
+        layout: 'StandaloneLayout',
+      });
+    }
+  });
+});
+
+// generic dropzone wiring: calls onFiles(FileList) on click-choose or drop
+function wireDropzone(zoneEl, inputEl, onFiles) {
+  zoneEl.addEventListener('click', () => inputEl.click());
+  zoneEl.addEventListener('dragover', (e) => { e.preventDefault(); zoneEl.classList.add('drag'); });
+  zoneEl.addEventListener('dragleave', () => zoneEl.classList.remove('drag'));
+  zoneEl.addEventListener('drop', (e) => {
+    e.preventDefault();
+    zoneEl.classList.remove('drag');
+    if (e.dataTransfer.files.length) onFiles(e.dataTransfer.files);
+  });
+  inputEl.addEventListener('change', () => {
+    if (inputEl.files.length) onFiles(inputEl.files);
+    inputEl.value = '';
+  });
+}
+
+// ---------------------------------------------------------------------
+// SEARCH
+// ---------------------------------------------------------------------
+document.getElementById('searchBtn').addEventListener('click', async () => {
+  const q = document.getElementById('searchQuery').value.trim();
+  const statusEl = document.getElementById('searchStatus');
+  const resultsEl = document.getElementById('searchResults');
+  if (!q) { setStatus(statusEl, 'Enter a query.', true); return; }
+  const n = document.getElementById('searchN').value || 3;
+  setStatus(statusEl, 'Searching…');
+  resultsEl.innerHTML = '';
+  try {
+    const data = await fetchJson(serviceUrl(8090, `/search?q=${encodeURIComponent(q)}&n=${n}`));
+    setStatus(statusEl, `${data.results.length} result(s)`);
+    resultsEl.innerHTML = data.results.map((r) => `
+      <div class="result-card">
+        <a href="${escapeHtml(r.url)}" target="_blank" rel="noopener">${escapeHtml(r.title)}</a>
+        <p class="hint">${escapeHtml(r.snippet)}</p>
+      </div>
+    `).join('') || '<p class="hint">No results.</p>';
+  } catch (err) {
+    setStatus(statusEl, 'Error: ' + err.message, true);
+  }
+});
+
+// ---------------------------------------------------------------------
+// WEATHER
+// ---------------------------------------------------------------------
+document.getElementById('weatherBtn').addEventListener('click', async () => {
+  const location = document.getElementById('weatherLocation').value.trim();
+  const statusEl = document.getElementById('weatherStatus');
+  const resultEl = document.getElementById('weatherResult');
+  setStatus(statusEl, 'Fetching…');
+  resultEl.textContent = '';
+  try {
+    const path = location ? `/weather?location=${encodeURIComponent(location)}` : '/weather';
+    const data = await fetchJson(serviceUrl(8091, path));
+    resultEl.textContent = JSON.stringify(data, null, 2);
+    setStatus(statusEl, data.error ? 'No match.' : 'Done.', !!data.error);
+  } catch (err) {
+    setStatus(statusEl, 'Error: ' + err.message, true);
+  }
+});
+
+// ---------------------------------------------------------------------
+// LAYA (laya-service /v1/systemone) — mirrors the criteria payload
+// voice_assistant.py's classify_tool_via_laya would send, and the real
+// response shape confirmed via laya_benchmark.py:
+// answers.tool_choice.{choice, probabilities, confidence}.
+// ---------------------------------------------------------------------
+document.getElementById('layaBtn').addEventListener('click', async () => {
+  const text = document.getElementById('layaText').value.trim();
+  const statusEl = document.getElementById('layaStatus');
+  const bars = document.getElementById('layaBars');
+  const resultEl = document.getElementById('layaResult');
+  if (!text) { setStatus(statusEl, 'Enter some text.', true); return; }
+  setStatus(statusEl, 'Classifying…');
+  bars.innerHTML = '';
+  resultEl.textContent = '';
+  const payload = {
+    state: { body: text },
+    questions: {
+      tool_choice: {
+        type: 'choice',
+        instructions: 'which tool (if any) is needed to answer this?',
+        criteria: {
+          web_search: 'Search the web for current, up-to-date information',
+          get_weather: "Get the current weather and today's forecast for a location. If the user doesn't specify a location, omit it — it defaults to our home location.",
+          none: 'No tool is needed — a general-knowledge or conversational question answerable directly.',
+        },
+      },
+    },
+  };
+  try {
+    const data = await fetchJson(serviceUrl(8097, '/v1/systemone'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const answer = data.answers && data.answers.tool_choice;
+    if (answer) {
+      const probs = Object.entries(answer.probabilities || {}).sort((a, b) => b[1] - a[1]);
+      bars.innerHTML = probs.map(([label, p]) => `
+        <div class="bar-row">
+          <span class="bar-label">${escapeHtml(label)}${label === answer.choice ? ' ← chosen' : ''}</span>
+          <span class="bar-track"><span class="bar-fill" style="width:${(p * 100).toFixed(0)}%"></span></span>
+          <span class="bar-pct">${(p * 100).toFixed(0)}%</span>
+        </div>
+      `).join('');
+      setStatus(statusEl, `Chose "${answer.choice}" (confidence ${(answer.confidence * 100).toFixed(0)}%)`);
+    } else {
+      setStatus(statusEl, 'Done — unexpected response shape, see raw JSON below.');
+    }
+    resultEl.textContent = JSON.stringify(data, null, 2);
+  } catch (err) {
+    setStatus(statusEl, 'Error: ' + err.message, true);
+  }
+});
+
+// ---------------------------------------------------------------------
+// PHOTO PREFS (photo-prefs-service)
+// ---------------------------------------------------------------------
+(() => {
+  const summaryBtn = document.getElementById('prefsSummaryBtn');
+  const summaryStatus = document.getElementById('prefsSummaryStatus');
+  const summaryEl = document.getElementById('prefsSummary');
+  const pathInput = document.getElementById('prefsPath');
+  const getBtn = document.getElementById('prefsGetBtn');
+  const statusEl = document.getElementById('prefsStatus');
+  const rotationSelect = document.getElementById('prefsRotation');
+  const hiddenCheckbox = document.getElementById('prefsHidden');
+  const orientedCheckbox = document.getElementById('prefsOriented');
+  const saveBtn = document.getElementById('prefsSaveBtn');
+  const clearBtn = document.getElementById('prefsClearBtn');
+  const resultEl = document.getElementById('prefsResult');
+
+  function applyResult(data) {
+    rotationSelect.value = (data.rotation_degrees === null || data.rotation_degrees === undefined)
+      ? '' : String(data.rotation_degrees);
+    hiddenCheckbox.checked = !!data.hidden;
+    orientedCheckbox.checked = !!data.oriented;
+    resultEl.textContent = JSON.stringify(data, null, 2);
+  }
+
+  summaryBtn.addEventListener('click', async () => {
+    setStatus(summaryStatus, 'Loading…');
+    try {
+      const data = await fetchJson(serviceUrl(8098, '/prefs'));
+      summaryEl.textContent =
+        `${Object.keys(data.rotations).length} rotation override(s), ` +
+        `${data.hidden.length} hidden, ${data.oriented.length} orientation-checked.`;
+      setStatus(summaryStatus, 'Done.');
+    } catch (err) {
+      setStatus(summaryStatus, 'Error: ' + err.message, true);
+    }
+  });
+
+  getBtn.addEventListener('click', async () => {
+    const path = pathInput.value.trim();
+    if (!path) { setStatus(statusEl, 'Enter a path.', true); return; }
+    setStatus(statusEl, 'Fetching…');
+    try {
+      const data = await fetchJson(serviceUrl(8098, `/prefs/${encodeURIComponent(path)}`));
+      applyResult(data);
+      setStatus(statusEl, 'Done.');
+    } catch (err) {
+      setStatus(statusEl, 'Error: ' + err.message, true);
+    }
+  });
+
+  saveBtn.addEventListener('click', async () => {
+    const path = pathInput.value.trim();
+    if (!path) { setStatus(statusEl, 'Enter a path.', true); return; }
+    const body = {
+      rotation_degrees: rotationSelect.value === '' ? null : Number(rotationSelect.value),
+      hidden: hiddenCheckbox.checked,
+      oriented: orientedCheckbox.checked,
+    };
+    setStatus(statusEl, 'Saving…');
+    try {
+      const data = await fetchJson(serviceUrl(8098, `/prefs/${encodeURIComponent(path)}`), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      applyResult(data);
+      setStatus(statusEl, 'Saved.');
+    } catch (err) {
+      setStatus(statusEl, 'Error: ' + err.message, true);
+    }
+  });
+
+  clearBtn.addEventListener('click', async () => {
+    const path = pathInput.value.trim();
+    if (!path) { setStatus(statusEl, 'Enter a path.', true); return; }
+    if (!confirm(`Clear all preferences for "${path}"?`)) return;
+    setStatus(statusEl, 'Clearing…');
+    try {
+      const data = await fetchJson(serviceUrl(8098, `/prefs/${encodeURIComponent(path)}`), { method: 'DELETE' });
+      applyResult(data);
+      setStatus(statusEl, 'Cleared.');
+    } catch (err) {
+      setStatus(statusEl, 'Error: ' + err.message, true);
+    }
+  });
+})();
+
+// ---------------------------------------------------------------------
+// DETECT (image-service /analyze)
+// ---------------------------------------------------------------------
+(() => {
+  const dropzone = document.getElementById('dropzone-detect');
+  const fileInput = document.getElementById('fileInput-detect');
+  const analyzeBtn = document.getElementById('analyzeBtn');
+  const canvas = document.getElementById('canvas-detect');
+  const ctx = canvas.getContext('2d');
+  const statusEl = document.getElementById('analyzeStatus');
+  const jsonOutput = document.getElementById('analyzeJson');
+
+  let currentImage = null;
+  let currentFile = null;
+
+  wireDropzone(dropzone, fileInput, (files) => loadFile(files[0]));
+
+  function loadFile(file) {
+    currentFile = file;
+    const img = new Image();
+    img.onload = () => {
+      currentImage = img;
+      canvas.width = img.naturalWidth;
+      canvas.height = img.naturalHeight;
+      ctx.drawImage(img, 0, 0);
+      jsonOutput.textContent = '';
+      setStatus(statusEl, '');
+      analyzeBtn.disabled = false;
+    };
+    img.src = URL.createObjectURL(file);
+  }
+
+  analyzeBtn.addEventListener('click', async () => {
+    if (!currentFile) return;
+    analyzeBtn.disabled = true;
+    setStatus(statusEl, 'Analyzing…');
+    try {
+      const form = new FormData();
+      form.append('image', currentFile);
+      const data = await fetchJson(serviceUrl(8092, '/analyze'), { method: 'POST', body: form });
+      jsonOutput.textContent = JSON.stringify(data, null, 2);
+      drawResults(data);
+      setStatus(statusEl, `Found ${data.objects.length} object(s), ${data.faces.length} face(s).`);
+    } catch (err) {
+      setStatus(statusEl, 'Error: ' + err.message, true);
+    } finally {
+      analyzeBtn.disabled = false;
+    }
+  });
+
+  function drawResults(data) {
+    ctx.drawImage(currentImage, 0, 0);
+    ctx.lineWidth = Math.max(2, canvas.width / 400);
+    const fontSize = Math.max(14, Math.round(canvas.width / 60));
+    ctx.font = `${fontSize}px sans-serif`;
+    ctx.textBaseline = 'top';
+    for (const obj of data.objects || []) {
+      drawBox(obj.box, `${obj.label} ${(obj.confidence * 100).toFixed(0)}%`, '#00c853', fontSize);
+    }
+    for (const face of data.faces || []) {
+      const label = `${face.name || 'unknown'} ${(face.confidence * 100).toFixed(0)}%`;
+      drawBox(face.box, label, face.name ? '#2979ff' : '#ff6d00', fontSize);
+    }
+  }
+
+  function drawBox([x1, y1, x2, y2], label, color, fontSize) {
+    ctx.strokeStyle = color;
+    ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    const textWidth = ctx.measureText(label).width;
+    const textHeight = fontSize + 4;
+    const labelY = Math.max(0, y1 - textHeight);
+    ctx.fillStyle = color;
+    ctx.fillRect(x1, labelY, textWidth + 6, textHeight);
+    ctx.fillStyle = '#000';
+    ctx.fillText(label, x1 + 3, labelY + 2);
+  }
+})();
+
+// ---------------------------------------------------------------------
+// ENROLL (image-service /enroll, /enrollments)
+// ---------------------------------------------------------------------
+(() => {
+  const nameInput = document.getElementById('enrollName');
+  const dropzone = document.getElementById('dropzone-enroll');
+  const fileInput = document.getElementById('fileInput-enroll');
+  const editorSection = document.getElementById('editorSection-enroll');
+  const pendingInfo = document.getElementById('pendingInfo-enroll');
+  const editorCanvas = document.getElementById('editorCanvas-enroll');
+  const editorCtx = editorCanvas.getContext('2d');
+  const addCropBtn = document.getElementById('addCropBtn-enroll');
+  const clearSelectionBtn = document.getElementById('clearSelectionBtn-enroll');
+  const skipBtn = document.getElementById('skipBtn-enroll');
+  const stagedList = document.getElementById('stagedList-enroll');
+  const enrollBtn = document.getElementById('enrollBtn');
+  const statusEl = document.getElementById('enrollStatus');
+  const enrollmentsList = document.getElementById('enrollmentsList');
+  const refreshBtn = document.getElementById('refreshEnrollBtn');
+
+  let pending = [];
+  let currentImg = null;
+  let displayScale = 1;
+  let selection = null;
+  let dragging = false;
+  let dragStart = null;
+  let staged = [];
+
+  wireDropzone(dropzone, fileInput, addFiles);
+
+  function addFiles(fileList) {
+    const wasEmpty = pending.length === 0 && !currentImg;
+    for (const f of fileList) pending.push(f);
+    if (wasEmpty) loadNextPending();
+    else updatePendingInfo();
+  }
+
+  function loadNextPending() {
+    selection = null;
+    if (pending.length === 0) {
+      currentImg = null;
+      editorSection.style.display = 'none';
+      return;
+    }
+    editorSection.style.display = 'block';
+    const file = pending[0];
+    const img = new Image();
+    img.onload = () => {
+      currentImg = img;
+      const maxW = 700;
+      displayScale = Math.min(1, maxW / img.naturalWidth);
+      editorCanvas.width = Math.round(img.naturalWidth * displayScale);
+      editorCanvas.height = Math.round(img.naturalHeight * displayScale);
+      redrawEditor();
+      updatePendingInfo();
+    };
+    img.src = URL.createObjectURL(file);
+  }
+
+  function updatePendingInfo() {
+    pendingInfo.textContent = pending.length
+      ? `Editing "${pending[0].name}"${pending.length > 1 ? ` — ${pending.length - 1} more waiting` : ''}`
+      : '';
+  }
+
+  function redrawEditor() {
+    editorCtx.clearRect(0, 0, editorCanvas.width, editorCanvas.height);
+    editorCtx.drawImage(currentImg, 0, 0, editorCanvas.width, editorCanvas.height);
+    if (selection && selection.w > 2 && selection.h > 2) {
+      editorCtx.strokeStyle = '#2979ff';
+      editorCtx.lineWidth = 2;
+      editorCtx.strokeRect(selection.x, selection.y, selection.w, selection.h);
+      editorCtx.fillStyle = 'rgba(41,121,255,0.15)';
+      editorCtx.fillRect(selection.x, selection.y, selection.w, selection.h);
+    }
+  }
+
+  editorCanvas.addEventListener('pointerdown', (e) => {
+    editorCanvas.setPointerCapture(e.pointerId);
+    const rect = editorCanvas.getBoundingClientRect();
+    dragStart = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    dragging = true;
+    selection = { x: dragStart.x, y: dragStart.y, w: 0, h: 0 };
+  });
+  editorCanvas.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const rect = editorCanvas.getBoundingClientRect();
+    const x = Math.max(0, Math.min(editorCanvas.width, e.clientX - rect.left));
+    const y = Math.max(0, Math.min(editorCanvas.height, e.clientY - rect.top));
+    selection = {
+      x: Math.min(dragStart.x, x), y: Math.min(dragStart.y, y),
+      w: Math.abs(x - dragStart.x), h: Math.abs(y - dragStart.y),
+    };
+    redrawEditor();
+  });
+  editorCanvas.addEventListener('pointerup', () => { dragging = false; });
+
+  clearSelectionBtn.addEventListener('click', () => { selection = null; redrawEditor(); });
+  skipBtn.addEventListener('click', () => { pending.shift(); loadNextPending(); });
+
+  addCropBtn.addEventListener('click', () => {
+    if (!currentImg) return;
+    let sx, sy, sw, sh;
+    if (selection && selection.w > 5 && selection.h > 5) {
+      sx = selection.x / displayScale; sy = selection.y / displayScale;
+      sw = selection.w / displayScale; sh = selection.h / displayScale;
+    } else {
+      sx = 0; sy = 0; sw = currentImg.naturalWidth; sh = currentImg.naturalHeight;
+    }
+    const cropCanvas = document.createElement('canvas');
+    cropCanvas.width = Math.round(sw);
+    cropCanvas.height = Math.round(sh);
+    cropCanvas.getContext('2d').drawImage(currentImg, sx, sy, sw, sh, 0, 0, cropCanvas.width, cropCanvas.height);
+    cropCanvas.toBlob((blob) => {
+      staged.push({ blob, filename: pending[0].name, previewUrl: URL.createObjectURL(blob) });
+      pending.shift();
+      renderStaged();
+      loadNextPending();
+    }, 'image/jpeg', 0.92);
+  });
+
+  function renderStaged() {
+    stagedList.innerHTML = '';
+    staged.forEach((item, i) => {
+      const div = document.createElement('div');
+      div.className = 'thumb';
+      const img = document.createElement('img');
+      img.src = item.previewUrl;
+      const removeBtn = document.createElement('button');
+      removeBtn.textContent = '×';
+      removeBtn.onclick = () => { URL.revokeObjectURL(item.previewUrl); staged.splice(i, 1); renderStaged(); };
+      div.appendChild(img);
+      div.appendChild(removeBtn);
+      stagedList.appendChild(div);
+    });
+    enrollBtn.disabled = staged.length === 0;
+    enrollBtn.textContent = staged.length ? `Enroll ${staged.length} photo${staged.length === 1 ? '' : 's'}` : 'Enroll';
+  }
+
+  enrollBtn.addEventListener('click', async () => {
+    const name = nameInput.value.trim();
+    if (!name) { setStatus(statusEl, 'Enter a name first.', true); return; }
+    if (staged.length === 0) return;
+    const form = new FormData();
+    form.append('name', name);
+    staged.forEach((item) => form.append('images', item.blob, item.filename));
+    enrollBtn.disabled = true;
+    setStatus(statusEl, 'Enrolling…');
+    try {
+      const data = await fetchJson(serviceUrl(8092, '/enroll'), { method: 'POST', body: form });
+      setStatus(statusEl, `Enrolled "${data.name}": +${data.embeddings_added} photo(s), ${data.embeddings_total} total.`);
+      staged.forEach((item) => URL.revokeObjectURL(item.previewUrl));
+      staged = [];
+      renderStaged();
+      loadEnrollments();
+    } catch (err) {
+      setStatus(statusEl, 'Error: ' + err.message, true);
+    } finally {
+      enrollBtn.disabled = staged.length === 0;
+    }
+  });
+
+  async function loadEnrollments() {
+    try {
+      const data = await fetchJson(serviceUrl(8092, '/enrollments'));
+      enrollmentsList.innerHTML = '';
+      if (data.people.length === 0) {
+        enrollmentsList.innerHTML = '<li class="empty">No one enrolled yet.</li>';
+        return;
+      }
+      for (const p of data.people) {
+        const li = document.createElement('li');
+        const label = document.createElement('span');
+        label.innerHTML = `${escapeHtml(p.name)} <span class="hint">(${p.embeddings} photo${p.embeddings === 1 ? '' : 's'})</span>`;
+        const delBtn = document.createElement('button');
+        delBtn.textContent = 'Delete';
+        delBtn.onclick = () => deleteEnrollment(p.name);
+        li.appendChild(label);
+        li.appendChild(delBtn);
+        enrollmentsList.appendChild(li);
+      }
+    } catch (err) {
+      enrollmentsList.innerHTML = `<li class="empty">Couldn't load enrollments: ${escapeHtml(err.message)}</li>`;
+    }
+  }
+
+  async function deleteEnrollment(name) {
+    if (!confirm(`Delete all enrolled photos for "${name}"?`)) return;
+    try {
+      await fetchJson(serviceUrl(8092, '/enrollments/' + encodeURIComponent(name)), { method: 'DELETE' });
+      loadEnrollments();
+    } catch (err) {
+      setStatus(statusEl, 'Error deleting: ' + err.message, true);
+    }
+  }
+
+  refreshBtn.addEventListener('click', loadEnrollments);
+  loadEnrollments();
+})();
+
+// ---------------------------------------------------------------------
+// SCENE (scene-service /classify)
+// ---------------------------------------------------------------------
+(() => {
+  const dropzone = document.getElementById('dropzone-scene');
+  const fileInput = document.getElementById('fileInput-scene');
+  const classifyBtn = document.getElementById('classifyBtn');
+  const statusEl = document.getElementById('classifyStatus');
+  const preview = document.getElementById('scenePreview');
+  const bars = document.getElementById('sceneBars');
+
+  let currentFile = null;
+
+  wireDropzone(dropzone, fileInput, (files) => {
+    currentFile = files[0];
+    preview.src = URL.createObjectURL(currentFile);
+    preview.style.display = 'block';
+    bars.innerHTML = '';
+    setStatus(statusEl, '');
+    classifyBtn.disabled = false;
+  });
+
+  classifyBtn.addEventListener('click', async () => {
+    if (!currentFile) return;
+    classifyBtn.disabled = true;
+    setStatus(statusEl, 'Classifying…');
+    try {
+      const form = new FormData();
+      form.append('image', currentFile);
+      const data = await fetchJson(serviceUrl(8093, '/classify'), { method: 'POST', body: form });
+      bars.innerHTML = data.scenes.map((s) => `
+        <div class="bar-row">
+          <span class="bar-label">${escapeHtml(s.label)}</span>
+          <span class="bar-track"><span class="bar-fill" style="width:${(s.confidence * 100).toFixed(0)}%"></span></span>
+          <span class="bar-pct">${(s.confidence * 100).toFixed(0)}%</span>
+        </div>
+      `).join('');
+      setStatus(statusEl, 'Done.');
+    } catch (err) {
+      setStatus(statusEl, 'Error: ' + err.message, true);
+    } finally {
+      classifyBtn.disabled = false;
+    }
+  });
+})();
+
+// ---------------------------------------------------------------------
+// ORIENTATION (orientation-service /classify-orientation)
+// ---------------------------------------------------------------------
+(() => {
+  const dropzone = document.getElementById('dropzone-orientation');
+  const fileInput = document.getElementById('fileInput-orientation');
+  const orientationBtn = document.getElementById('orientationBtn');
+  const statusEl = document.getElementById('orientationStatus');
+  const preview = document.getElementById('orientationPreview');
+
+  let currentFile = null;
+
+  wireDropzone(dropzone, fileInput, (files) => {
+    currentFile = files[0];
+    preview.src = URL.createObjectURL(currentFile);
+    preview.style.display = 'block';
+    preview.style.transform = 'none';
+    setStatus(statusEl, '');
+    orientationBtn.disabled = false;
+  });
+
+  orientationBtn.addEventListener('click', async () => {
+    if (!currentFile) return;
+    orientationBtn.disabled = true;
+    setStatus(statusEl, 'Detecting…');
+    try {
+      const form = new FormData();
+      form.append('image', currentFile);
+      const data = await fetchJson(serviceUrl(8096, '/classify-orientation'), { method: 'POST', body: form });
+      // rotation_degrees is CCW-relative-to-upright; CSS rotate() is
+      // clockwise-positive, so rotating by +rotation_degrees is the
+      // correction, not a re-application of the same tilt.
+      preview.style.transform = `rotate(${data.rotation_degrees}deg)`;
+      setStatus(statusEl, `${data.rotation_degrees}° CCW off upright, confidence ${(data.confidence * 100).toFixed(0)}%`);
+    } catch (err) {
+      setStatus(statusEl, 'Error: ' + err.message, true);
+    } finally {
+      orientationBtn.disabled = false;
+    }
+  });
+})();
+
+// ---------------------------------------------------------------------
+// TTS
+// ---------------------------------------------------------------------
+document.getElementById('ttsBtn').addEventListener('click', async () => {
+  const text = document.getElementById('ttsText').value.trim();
+  const statusEl = document.getElementById('ttsStatus');
+  const audioEl = document.getElementById('ttsAudio');
+  if (!text) { setStatus(statusEl, 'Enter some text.', true); return; }
+  const voice = document.getElementById('ttsVoice').value;
+  setStatus(statusEl, 'Synthesizing…');
+  try {
+    const resp = await fetch(serviceUrl(8000, '/v1/audio/speech'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'tts-1', voice, input: text, response_format: 'wav' }),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
+    const blob = await resp.blob();
+    audioEl.src = URL.createObjectURL(blob);
+    audioEl.style.display = 'block';
+    audioEl.play();
+    setStatus(statusEl, 'Done.');
+  } catch (err) {
+    setStatus(statusEl, 'Error: ' + err.message, true);
+  }
+});
+
+// ---------------------------------------------------------------------
+// STT
+// ---------------------------------------------------------------------
+(() => {
+  const fileInput = document.getElementById('sttFile');
+  const recordBtn = document.getElementById('sttRecordBtn');
+  const stopBtn = document.getElementById('sttStopBtn');
+  const transcribeBtn = document.getElementById('sttTranscribeBtn');
+  const statusEl = document.getElementById('sttStatus');
+  const preview = document.getElementById('sttPreview');
+  const resultEl = document.getElementById('sttResult');
+  const languageInput = document.getElementById('sttLanguage');
+
+  let mediaRecorder = null;
+  let recordedChunks = [];
+  let audioBlob = null;
+
+  // navigator.mediaDevices only exists in a secure context (HTTPS or
+  // http://localhost) — on a plain http://<LAN IP> page like this one it's
+  // simply undefined, which throws a confusing property-access error if we
+  // don't check for it up front.
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    recordBtn.disabled = true;
+    document.getElementById('sttMicWarning').style.display = 'block';
+  }
+
+  fileInput.addEventListener('change', () => {
+    if (!fileInput.files.length) return;
+    audioBlob = fileInput.files[0];
+    showPreview(audioBlob);
+    transcribeBtn.disabled = false;
+  });
+
+  recordBtn.addEventListener('click', async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recordedChunks = [];
+      mediaRecorder = new MediaRecorder(stream);
+      mediaRecorder.ondataavailable = (e) => recordedChunks.push(e.data);
+      mediaRecorder.onstop = () => {
+        audioBlob = new Blob(recordedChunks, { type: mediaRecorder.mimeType });
+        showPreview(audioBlob);
+        transcribeBtn.disabled = false;
+        stream.getTracks().forEach((t) => t.stop());
+      };
+      mediaRecorder.start();
+      recordBtn.disabled = true;
+      stopBtn.disabled = false;
+      setStatus(statusEl, 'Recording…');
+    } catch (err) {
+      setStatus(statusEl, 'Mic error: ' + err.message, true);
+    }
+  });
+
+  stopBtn.addEventListener('click', () => {
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+    recordBtn.disabled = false;
+    stopBtn.disabled = true;
+    setStatus(statusEl, 'Recorded.');
+  });
+
+  function showPreview(blob) {
+    preview.src = URL.createObjectURL(blob);
+    preview.style.display = 'block';
+  }
+
+  transcribeBtn.addEventListener('click', async () => {
+    if (!audioBlob) return;
+    setStatus(statusEl, 'Transcribing…');
+    resultEl.textContent = '';
+    try {
+      const form = new FormData();
+      form.append('file', audioBlob, audioBlob.name || 'recording.webm');
+      const language = languageInput.value.trim();
+      if (language) form.append('language', language);
+      const data = await fetchJson(serviceUrl(8083, '/inference'), { method: 'POST', body: form });
+      resultEl.textContent = data.text;
+      setStatus(statusEl, 'Done.');
+    } catch (err) {
+      setStatus(statusEl, 'Error: ' + err.message, true);
+    }
+  });
+})();
+
+// ---------------------------------------------------------------------
+// LLM CHAT
+// ---------------------------------------------------------------------
+(() => {
+  const log = document.getElementById('chatLog');
+  const input = document.getElementById('chatInput');
+  const sendBtn = document.getElementById('chatSendBtn');
+  const resetBtn = document.getElementById('chatResetBtn');
+  const statusEl = document.getElementById('chatStatus');
+
+  let messages = [];
+
+  function render() {
+    log.innerHTML = messages.map((m) => `<div class="chat-msg chat-${m.role}"><strong>${m.role}:</strong> ${escapeHtml(m.content)}</div>`).join('');
+    log.scrollTop = log.scrollHeight;
+  }
+
+  resetBtn.addEventListener('click', () => { messages = []; render(); setStatus(statusEl, ''); });
+  sendBtn.addEventListener('click', send);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); });
+
+  async function send() {
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    messages.push({ role: 'user', content: text });
+    messages.push({ role: 'assistant', content: '' });
+    render();
+    setStatus(statusEl, 'Thinking…');
+
+    try {
+      // Qwen3 has a "thinking mode" that silently burns the whole
+      // max_tokens budget on an invisible <think> block unless suppressed
+      // — see CLAUDE.md and SYSTEM_PROMPT in voice_assistant.py. Confirmed
+      // live: without this, a 50-token request returned zero content.
+      const apiMessages = [{ role: 'system', content: '/no_think' }, ...messages.slice(0, -1)];
+      const resp = await fetch(serviceUrl(8081, '/v1/chat/completions'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages: apiMessages, stream: true, max_tokens: 400 }),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop();
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue;
+          const data = line.slice(6);
+          if (data === '[DONE]') continue;
+          const parsed = JSON.parse(data);
+          const delta = parsed.choices?.[0]?.delta?.content;
+          if (delta) {
+            messages[messages.length - 1].content += delta;
+            render();
+          }
+        }
+      }
+      setStatus(statusEl, '');
+    } catch (err) {
+      setStatus(statusEl, 'Error: ' + err.message, true);
+    }
+  }
+})();
+</script>
+</body>
+</html>

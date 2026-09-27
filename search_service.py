@@ -18,11 +18,21 @@ import logging
 
 from ddgs import DDGS
 from fastapi import FastAPI, Query
+from fastapi.middleware.cors import CORSMiddleware
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 logger = logging.getLogger("search-service")
 
 app = FastAPI()
+# LAN-trust, no-auth model throughout this project — open CORS so a
+# browser-based test page (e.g. services_playground.html) can call this
+# cross-origin.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # ddgs sometimes returns a full paragraph as a "snippet" (seen live: ~1700
 # chars from a single result) — with 5 results that easily balloons the

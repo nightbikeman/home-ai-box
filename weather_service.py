@@ -21,6 +21,7 @@ import logging
 
 import requests
 from fastapi import FastAPI, Query
+from fastapi.middleware.cors import CORSMiddleware
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 logger = logging.getLogger("weather-service")
@@ -41,6 +42,15 @@ WEATHER_CODES = {
 }
 
 app = FastAPI()
+# LAN-trust, no-auth model throughout this project — open CORS so a
+# browser-based test page (e.g. services_playground.html) can call this
+# cross-origin.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 session = requests.Session()
 
 
