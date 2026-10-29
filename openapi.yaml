@@ -50,7 +50,8 @@ tags:
       photo-prefs-service (photo_prefs_service.py) — port 8098. Read-write;
       centralizes photo_slideshow's per-photo rotation override/hidden/
       orientation-checked state (see PHOTO_PREFS_SERVICE_SPEC.md at the
-      repo root). Deliberately independent of photo-library-service/
+      repo root), plus user-entered free-text location/description per
+      photo. Deliberately independent of photo-library-service/
       photo_library.db.
   - name: laya
     description: >-
@@ -594,7 +595,8 @@ paths:
         Body shape identical to GET /prefs's response. A merge, not a
         replace-everything operation — for any path mentioned, only the
         fields actually present for it in this call (in rotations/hidden/
-        oriented) are set; anything not mentioned for that path is left as
+        oriented/locations/descriptions) are set; anything not mentioned
+        for that path is left as
         it already was (or default, if new). Used once to load
         seed_data/photo_prefs_seed.json; also generally useful for any
         future bulk restore.
@@ -642,10 +644,12 @@ paths:
       tags: [photo-prefs]
       summary: Partial upsert of one photo's preferences
       description: >
-        Body may include any subset of {rotation_degrees, hidden, oriented}
-        — only the given fields change; creates the row if absent. An
-        explicit `"rotation_degrees": null` clears the override (distinct
-        from omitting the field entirely, which leaves it unchanged).
+        Body may include any subset of {rotation_degrees, hidden, oriented,
+        location, description} — only the given fields change; creates the
+        row if absent. An explicit `null` for rotation_degrees/location/
+        description clears it (distinct from omitting the field entirely,
+        which leaves it unchanged). location/description are
+        whitespace-stripped, and a blank string is stored as null.
       operationId: patchOnePref
       parameters:
         - name: relative_path
@@ -662,6 +666,8 @@ paths:
                 rotation_degrees: { type: [integer, "null"], enum: [0, 90, 180, 270, null] }
                 hidden: { type: boolean }
                 oriented: { type: boolean }
+                location: { type: [string, "null"], maxLength: 2000 }
+                description: { type: [string, "null"], maxLength: 2000 }
       responses:
         "200":
           description: This path's preferences after the update.
@@ -673,7 +679,7 @@ paths:
     delete:
       tags: [photo-prefs]
       summary: Clear one photo's preferences entirely
-      description: Full reset to defaults — un-hide, un-rotate, un-mark-oriented.
+      description: Full reset to defaults — un-hide, un-rotate, un-mark-oriented, clear location/description.
       operationId: deleteOnePref
       parameters:
         - name: relative_path
@@ -997,7 +1003,7 @@ components:
         count: { type: integer, description: Number of distinct matching photos/videos. }
     PrefsItem:
       type: object
-      required: [rotation_degrees, hidden, oriented]
+      required: [rotation_degrees, hidden, oriented, location, description]
       properties:
         rotation_degrees:
           type: [integer, "null"]
@@ -1005,6 +1011,8 @@ components:
           description: Clockwise degrees to display upright; null = no override.
         hidden: { type: boolean }
         oriented: { type: boolean, description: Whether orientation-service has already been asked about this path. }
+        location: { type: [string, "null"], maxLength: 2000, description: Free-text location; null = unset. }
+        description: { type: [string, "null"], maxLength: 2000, description: Free-text description; null = unset. }
     PrefsBulk:
       type: object
       required: [rotations, hidden, oriented]
@@ -1019,6 +1027,14 @@ components:
         oriented:
           type: array
           items: { type: string }
+        locations:
+          type: object
+          additionalProperties: { type: string, maxLength: 2000 }
+          description: relative_path -> location, only for paths with one set. Optional on import.
+        descriptions:
+          type: object
+          additionalProperties: { type: string, maxLength: 2000 }
+          description: relative_path -> description, only for paths with one set. Optional on import.
 
   responses:
     BadRequest:

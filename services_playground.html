@@ -191,7 +191,8 @@
     GET/PATCH/DELETE /prefs/{path}, POST /prefs/import — photo-prefs-service,
     port 8098. Centralizes <code>photo_slideshow</code>'s per-photo rotation
     override, hidden flag, and whether orientation-service has already been
-    asked about a path — previously trapped in a local JSON file on kiwi,
+    asked about a path — plus a free-text location/description per photo.
+    The display prefs were previously trapped in a local JSON file on kiwi,
     now seeded here from real accumulated data (see
     <code>PHOTO_PREFS_SERVICE_SPEC.md</code> at the repo root). Deliberately
     independent of photo-library-service/<code>photo_library.db</code>.
@@ -219,6 +220,14 @@
     </select>
     <label><input type="checkbox" id="prefsHidden"> Hidden</label>
     <label><input type="checkbox" id="prefsOriented"> Oriented</label>
+  </div>
+  <div class="row">
+    <label for="prefsLocation">Location:</label>
+    <input type="text" id="prefsLocation" maxlength="2000" placeholder="e.g. Portishead marina">
+  </div>
+  <div class="row">
+    <label for="prefsDescription">Description:</label>
+    <textarea id="prefsDescription" rows="3" maxlength="2000" placeholder="Free text"></textarea>
   </div>
   <div class="row">
     <button id="prefsSaveBtn">Save (PATCH)</button>
@@ -604,6 +613,8 @@ document.getElementById('layaBtn').addEventListener('click', async () => {
   const rotationSelect = document.getElementById('prefsRotation');
   const hiddenCheckbox = document.getElementById('prefsHidden');
   const orientedCheckbox = document.getElementById('prefsOriented');
+  const locationInput = document.getElementById('prefsLocation');
+  const descriptionInput = document.getElementById('prefsDescription');
   const saveBtn = document.getElementById('prefsSaveBtn');
   const clearBtn = document.getElementById('prefsClearBtn');
   const resultEl = document.getElementById('prefsResult');
@@ -613,6 +624,8 @@ document.getElementById('layaBtn').addEventListener('click', async () => {
       ? '' : String(data.rotation_degrees);
     hiddenCheckbox.checked = !!data.hidden;
     orientedCheckbox.checked = !!data.oriented;
+    locationInput.value = data.location || '';
+    descriptionInput.value = data.description || '';
     resultEl.textContent = JSON.stringify(data, null, 2);
   }
 
@@ -622,7 +635,9 @@ document.getElementById('layaBtn').addEventListener('click', async () => {
       const data = await fetchJson(serviceUrl(8098, '/prefs'));
       summaryEl.textContent =
         `${Object.keys(data.rotations).length} rotation override(s), ` +
-        `${data.hidden.length} hidden, ${data.oriented.length} orientation-checked.`;
+        `${data.hidden.length} hidden, ${data.oriented.length} orientation-checked, ` +
+        `${Object.keys(data.locations || {}).length} location(s), ` +
+        `${Object.keys(data.descriptions || {}).length} description(s).`;
       setStatus(summaryStatus, 'Done.');
     } catch (err) {
       setStatus(summaryStatus, 'Error: ' + err.message, true);
@@ -649,6 +664,9 @@ document.getElementById('layaBtn').addEventListener('click', async () => {
       rotation_degrees: rotationSelect.value === '' ? null : Number(rotationSelect.value),
       hidden: hiddenCheckbox.checked,
       oriented: orientedCheckbox.checked,
+      // Blank is fine — the service stores a blank string as null.
+      location: locationInput.value,
+      description: descriptionInput.value,
     };
     setStatus(statusEl, 'Saving…');
     try {

@@ -201,3 +201,14 @@ Same pattern as every other service in `ansible/backend.yml`:
 - `curl -s -X PATCH http://192.168.1.109:8098/prefs/some/test/path.jpg -H 'Content-Type: application/json' -d '{"hidden": true}'` then `GET /prefs/some/test/path.jpg` reflects it; `DELETE` clears it back to defaults.
 - Add a tab to `services_playground.html` alongside the others, same
   drag-and-drop-or-fetch style as the closest existing tab.
+
+## Later additions (not part of the original handoff)
+
+- **`location` / `description`** — two nullable free-text columns on
+  `prefs`, user-entered per photo. Exposed on every per-path response,
+  settable via `PATCH` (explicit `null` clears; blank strings are stored as
+  `null`; max 2000 chars), and as optional `locations`/`descriptions`
+  (`{relative_path: text}`) maps in `GET /prefs` and `POST /prefs/import`.
+  Existing DBs are migrated in place (`ALTER TABLE ... ADD COLUMN`) on first
+  connection. Purely additive — existing keys are unchanged, so a client
+  built against the shape above keeps working.
