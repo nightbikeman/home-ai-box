@@ -191,7 +191,8 @@
     GET/PATCH/DELETE /prefs/{path}, POST /prefs/import — photo-prefs-service,
     port 8098. Centralizes <code>photo_slideshow</code>'s per-photo rotation
     override, hidden flag, and whether orientation-service has already been
-    asked about a path — plus a free-text location/description per photo.
+    asked about a path — plus a free-text location/description and a
+    partial date (year, year-month, or full date) per photo.
     The display prefs were previously trapped in a local JSON file on kiwi,
     now seeded here from real accumulated data (see
     <code>PHOTO_PREFS_SERVICE_SPEC.md</code> at the repo root). Deliberately
@@ -224,6 +225,9 @@
   <div class="row">
     <label for="prefsLocation">Location:</label>
     <input type="text" id="prefsLocation" maxlength="2000" placeholder="e.g. Portishead marina">
+    <label for="prefsDate">Date:</label>
+    <input type="text" id="prefsDate" style="flex: 0 0 13em; min-width: 0" pattern="\d{4}(-\d{2}(-\d{2})?)?"
+           title="YYYY, YYYY-MM or YYYY-MM-DD" placeholder="YYYY, YYYY-MM or YYYY-MM-DD">
   </div>
   <div class="row">
     <label for="prefsDescription">Description:</label>
@@ -615,6 +619,7 @@ document.getElementById('layaBtn').addEventListener('click', async () => {
   const orientedCheckbox = document.getElementById('prefsOriented');
   const locationInput = document.getElementById('prefsLocation');
   const descriptionInput = document.getElementById('prefsDescription');
+  const dateInput = document.getElementById('prefsDate');
   const saveBtn = document.getElementById('prefsSaveBtn');
   const clearBtn = document.getElementById('prefsClearBtn');
   const resultEl = document.getElementById('prefsResult');
@@ -626,6 +631,7 @@ document.getElementById('layaBtn').addEventListener('click', async () => {
     orientedCheckbox.checked = !!data.oriented;
     locationInput.value = data.location || '';
     descriptionInput.value = data.description || '';
+    dateInput.value = data.date || '';
     resultEl.textContent = JSON.stringify(data, null, 2);
   }
 
@@ -637,7 +643,8 @@ document.getElementById('layaBtn').addEventListener('click', async () => {
         `${Object.keys(data.rotations).length} rotation override(s), ` +
         `${data.hidden.length} hidden, ${data.oriented.length} orientation-checked, ` +
         `${Object.keys(data.locations || {}).length} location(s), ` +
-        `${Object.keys(data.descriptions || {}).length} description(s).`;
+        `${Object.keys(data.descriptions || {}).length} description(s), ` +
+        `${Object.keys(data.dates || {}).length} date(s).`;
       setStatus(summaryStatus, 'Done.');
     } catch (err) {
       setStatus(summaryStatus, 'Error: ' + err.message, true);
@@ -667,6 +674,8 @@ document.getElementById('layaBtn').addEventListener('click', async () => {
       // Blank is fine — the service stores a blank string as null.
       location: locationInput.value,
       description: descriptionInput.value,
+      // Server validates (YYYY / YYYY-MM / YYYY-MM-DD) and 422s otherwise.
+      date: dateInput.value,
     };
     setStatus(statusEl, 'Saving…');
     try {

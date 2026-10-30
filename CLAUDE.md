@@ -74,7 +74,7 @@ this box but are unmanaged by either playbook — left alone.
 | photo-library-service (`photo_library_service.py`) | 8095 | systemd | Read-only query API over the photo-library SQLite DB. |
 | orientation-service (`orientation_service.py`) | 8096 | systemd | `POST /classify-orientation` — 0/90/180/270 rotation detection (ternaus/check_orientation, exported to ONNX). Called by `photo_scan.py`/`video_scan.py` for images/frames lacking usable EXIF. Not wired into the LLM's tool-calling. |
 | laya-service (`laya_service.py` wrapping laya-serve, third-party — laya-ai.com) | 8097 | systemd | `POST /v1/systemone` — Laya AI "decision model" (ModernBERT-large, 421M, Apache-2.0), the one service on this box that needs torch (isolated in its own venv at `/opt/laya-service/venv` — every other service installs system-wide). Run via `laya_service.py`, a thin wrapper adding the same open-CORS `CORSMiddleware` every other hand-written service here uses — laya-serve's own console script ships with none, which broke `services_playground.html`'s cross-origin fetch outright. **Deployed but deliberately not wired into anything** — see [Tool calling](#tool-calling) for why. |
-| photo-prefs-service (`photo_prefs_service.py`) | 8098 | systemd | `GET /prefs`, `GET/PATCH/DELETE /prefs/{path}`, `POST /prefs/import` — centralizes `photo_slideshow`'s per-photo rotation override / hidden / orientation-checked state, previously trapped in a local JSON file per client (kiwi's), plus user-entered free-text `location`/`description` per photo. Deliberately its own service and SQLite DB, independent of `photo_library_service.py`/`photo_library.db` — see `PHOTO_PREFS_SERVICE_SPEC.md` at the repo root (written by a peer session on the separate `photo_slideshow` project) for the full rationale. Seeded once from kiwi's real accumulated data (`seed_data/photo_prefs_seed.json`, 1068 rotations / 132 hidden / 13158 orientation-checked, 13295 unique paths) via `POST /prefs/import`. |
+| photo-prefs-service (`photo_prefs_service.py`) | 8098 | systemd | `GET /prefs`, `GET/PATCH/DELETE /prefs/{path}`, `POST /prefs/import` — centralizes `photo_slideshow`'s per-photo rotation override / hidden / orientation-checked state, previously trapped in a local JSON file per client (kiwi's), plus user-entered free-text `location`/`description` and a partial-precision `date` per photo. Deliberately its own service and SQLite DB, independent of `photo_library_service.py`/`photo_library.db` — see `PHOTO_PREFS_SERVICE_SPEC.md` at the repo root (written by a peer session on the separate `photo_slideshow` project) for the full rationale. Seeded once from kiwi's real accumulated data (`seed_data/photo_prefs_seed.json`, 1068 rotations / 132 hidden / 13158 orientation-checked, 13295 unique paths) via `POST /prefs/import`. |
 
 Each service runs as its own dedicated, unprivileged system user matching its name (e.g.
 `llama-server`, `image-service`), not a shared human login. The combined OpenAPI spec is served at
@@ -235,6 +235,10 @@ addition, not in the original spec): nullable columns, editable via `PATCH` (exp
 blank is stored as `null`, max 2000 chars), and returned as optional `locations`/`descriptions` maps
 in `GET /prefs` / `POST /prefs/import`. Added to the already-seeded live DB via an in-place
 `ALTER TABLE ... ADD COLUMN` migration on first connection (`_migrate()`), not a schema rebuild.
+A third user-editable field, `date`, follows the same pattern but holds a partial-precision ISO 8601
+date — `YYYY`, `YYYY-MM` or `YYYY-MM-DD`, whichever the person actually knows, stored as given (no
+invented `-01-01`, and it sorts correctly as a plain string). Validated as a real calendar value
+(`2014-13`, `2023-02-30`, `May 2014` → 422); `dates` is its bulk map.
 
 ### Classification services
 

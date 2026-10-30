@@ -212,3 +212,9 @@ Same pattern as every other service in `ansible/backend.yml`:
   Existing DBs are migrated in place (`ALTER TABLE ... ADD COLUMN`) on first
   connection. Purely additive — existing keys are unchanged, so a client
   built against the shape above keeps working.
+- **`date`** — one more nullable TEXT column, user-entered, in
+  partial-precision ISO 8601 (`"YYYY"`, `"YYYY-MM"` or `"YYYY-MM-DD"`,
+  whichever is actually known — never padded out to a full date).
+  Validated as a real calendar value (422 otherwise); same null/blank
+  clearing as `location`/`description`; bulk map `dates`. Migrated in the
+  same way.

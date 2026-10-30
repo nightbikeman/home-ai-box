@@ -50,8 +50,8 @@ tags:
       photo-prefs-service (photo_prefs_service.py) — port 8098. Read-write;
       centralizes photo_slideshow's per-photo rotation override/hidden/
       orientation-checked state (see PHOTO_PREFS_SERVICE_SPEC.md at the
-      repo root), plus user-entered free-text location/description per
-      photo. Deliberately independent of photo-library-service/
+      repo root), plus user-entered free-text location/description and a
+      partial-precision date per photo. Deliberately independent of photo-library-service/
       photo_library.db.
   - name: laya
     description: >-
@@ -595,7 +595,7 @@ paths:
         Body shape identical to GET /prefs's response. A merge, not a
         replace-everything operation — for any path mentioned, only the
         fields actually present for it in this call (in rotations/hidden/
-        oriented/locations/descriptions) are set; anything not mentioned
+        oriented/locations/descriptions/dates) are set; anything not mentioned
         for that path is left as
         it already was (or default, if new). Used once to load
         seed_data/photo_prefs_seed.json; also generally useful for any
@@ -645,11 +645,13 @@ paths:
       summary: Partial upsert of one photo's preferences
       description: >
         Body may include any subset of {rotation_degrees, hidden, oriented,
-        location, description} — only the given fields change; creates the
-        row if absent. An explicit `null` for rotation_degrees/location/
-        description clears it (distinct from omitting the field entirely,
-        which leaves it unchanged). location/description are
-        whitespace-stripped, and a blank string is stored as null.
+        location, description, date} — only the given fields change;
+        creates the row if absent. An explicit `null` for rotation_degrees/
+        location/description/date clears it (distinct from omitting the
+        field entirely, which leaves it unchanged). location/description/
+        date are whitespace-stripped, and a blank string is stored as null.
+        date must be YYYY, YYYY-MM or YYYY-MM-DD and a real calendar value
+        (e.g. 2014-13 or 2023-02-30 → 422).
       operationId: patchOnePref
       parameters:
         - name: relative_path
@@ -668,6 +670,7 @@ paths:
                 oriented: { type: boolean }
                 location: { type: [string, "null"], maxLength: 2000 }
                 description: { type: [string, "null"], maxLength: 2000 }
+                date: { type: [string, "null"], pattern: '^\d{4}(-\d{2}(-\d{2})?)?$' }
       responses:
         "200":
           description: This path's preferences after the update.
@@ -679,7 +682,7 @@ paths:
     delete:
       tags: [photo-prefs]
       summary: Clear one photo's preferences entirely
-      description: Full reset to defaults — un-hide, un-rotate, un-mark-oriented, clear location/description.
+      description: Full reset to defaults — un-hide, un-rotate, un-mark-oriented, clear location/description/date.
       operationId: deleteOnePref
       parameters:
         - name: relative_path
@@ -1003,7 +1006,7 @@ components:
         count: { type: integer, description: Number of distinct matching photos/videos. }
     PrefsItem:
       type: object
-      required: [rotation_degrees, hidden, oriented, location, description]
+      required: [rotation_degrees, hidden, oriented, location, description, date]
       properties:
         rotation_degrees:
           type: [integer, "null"]
@@ -1013,6 +1016,13 @@ components:
         oriented: { type: boolean, description: Whether orientation-service has already been asked about this path. }
         location: { type: [string, "null"], maxLength: 2000, description: Free-text location; null = unset. }
         description: { type: [string, "null"], maxLength: 2000, description: Free-text description; null = unset. }
+        date:
+          type: [string, "null"]
+          pattern: '^\d{4}(-\d{2}(-\d{2})?)?$'
+          description: >
+            Partial-precision ISO 8601 date — "YYYY", "YYYY-MM" or
+            "YYYY-MM-DD", whichever is actually known; null = unset. Sorts
+            correctly as a plain string.
     PrefsBulk:
       type: object
       required: [rotations, hidden, oriented]
@@ -1035,6 +1045,10 @@ components:
           type: object
           additionalProperties: { type: string, maxLength: 2000 }
           description: relative_path -> description, only for paths with one set. Optional on import.
+        dates:
+          type: object
+          additionalProperties: { type: string, pattern: '^\d{4}(-\d{2}(-\d{2})?)?$' }
+          description: relative_path -> partial date (YYYY / YYYY-MM / YYYY-MM-DD), only for paths with one set. Optional on import.
 
   responses:
     BadRequest:
