@@ -1,0 +1,16 @@
+[Unit]
+Description=Map tile caching proxy (OpenFreeMap) for the LAN
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{ map_service_dir }}
+Environment=MAP_SERVICE_MAX_CACHE_BYTES={{ map_service_max_cache_bytes }}
+ExecStart=/usr/bin/python3 -m uvicorn map_service:app --host 0.0.0.0 --port {{ map_port }}
+Restart=always
+User={{ map_service_user }}
+Group={{ map_service_user }}
+
+[Install]
+WantedBy=multi-user.target

@@ -11,7 +11,7 @@ info:
     global server — OpenAPI has no first-class notion of "one spec, many
     hosts."
 
-    Seven of these (search, weather, image, scene, orientation,
+    Eight of these (search, weather, map, image, scene, orientation,
     photo-library, photo-prefs) are this project's own FastAPI services;
     their request schemas here were cross-checked against each service's
     live auto-generated schema at `/openapi.json`, but their *response*
@@ -34,6 +34,12 @@ tags:
     description: search-service (search_service.py) — port 8090
   - name: weather
     description: weather-service (weather_service.py) — port 8091
+  - name: map
+    description: >-
+      map-service (map_service.py) — port 8099. Caching reverse proxy in
+      front of OpenFreeMap (https://openfreemap.org), a free/open-source,
+      planet-wide vector map tile API. Not wired into the LLM's
+      tool-calling.
   - name: image
     description: image-service (image_service.py) — port 8092
   - name: scene
@@ -151,6 +157,59 @@ paths:
                     required: [error]
                     properties:
                       error: { type: string }
+
+  /{path}:
+    servers:
+      - url: http://{host}:8099
+        variables: { host: { default: 192.168.1.109 } }
+    get:
+      tags: [map]
+      summary: Caching proxy for any OpenFreeMap path
+      description: >
+        Mirrors OpenFreeMap's own path layout 1:1 (https://tiles.openfreemap.org/{path}) —
+        e.g. `/styles/liberty` (style document), `/planet` (TileJSON),
+        `/planet/<version>/{z}/{x}/{y}.pbf` (a vector tile), `/sprites/...`,
+        `/fonts/{fontstack}/{range}.pbf`, `/natural_earth/ne2sr/{z}/{x}/{y}.png`
+        (hillshade raster). JSON responses (style documents, TileJSON) are
+        always fetched fresh from OpenFreeMap with every absolute
+        `https://tiles.openfreemap.org/...` URL inside them rewritten to
+        this service's own base URL; every other response is cached to
+        disk forever once fetched (OpenFreeMap itself serves these with a
+        ~10-year max-age — each path is content-addressed/versioned, so a
+        given path's bytes never change). Upstream 404s/errors pass
+        through unchanged and are never cached. See CLAUDE.md's "Map
+        tiles" section for the full design.
+      operationId: mapProxy
+      parameters:
+        - name: path
+          in: path
+          required: true
+          schema: { type: string }
+          description: Any path OpenFreeMap itself serves, verbatim.
+      responses:
+        "200":
+          description: >
+            Whatever OpenFreeMap returns at that path, byte-for-byte except
+            for the host-rewriting applied to JSON responses — content type
+            varies by path (application/json for style/TileJSON documents,
+            application/vnd.mapbox-vector-tile for tiles, image/png for
+            sprites/hillshade, application/x-protobuf for font glyph
+            ranges).
+          content:
+            application/json: { schema: { type: object } }
+            application/vnd.mapbox-vector-tile: { schema: { type: string, format: binary } }
+            image/png: { schema: { type: string, format: binary } }
+            application/x-protobuf: { schema: { type: string, format: binary } }
+        "400":
+          description: Rejected — the resolved path would escape the local cache directory.
+          content:
+            text/plain: { schema: { type: string } }
+        "404":
+          description: Passed through unchanged from OpenFreeMap (e.g. a style/sprite variant that doesn't exist).
+        "502":
+          description: The upstream request to OpenFreeMap failed (timeout, connection error, etc).
+          content:
+            text/plain: { schema: { type: string } }
 
   /analyze:
     servers:

@@ -94,8 +94,11 @@
   .chat-assistant { color: inherit; }
 
   #swagger-ui { background: #fff; border-radius: 6px; overflow: hidden; }
+
+  #mapContainer { height: 500px; border-radius: 6px; border: 1px solid #ccc; }
 </style>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.9.0/dist/maplibre-gl.css">
 </head>
 <body>
 <h1>services playground</h1>
@@ -112,6 +115,7 @@
 <nav class="tab-bar">
   <button class="tab-btn active" data-tab="search">Search</button>
   <button class="tab-btn" data-tab="weather">Weather</button>
+  <button class="tab-btn" data-tab="map">Map</button>
   <button class="tab-btn" data-tab="laya">Laya</button>
   <button class="tab-btn" data-tab="prefs">Photo Prefs</button>
   <button class="tab-btn" data-tab="detect">Detect</button>
@@ -157,6 +161,32 @@
     <span id="weatherStatus" class="status"></span>
   </div>
   <pre id="weatherResult"></pre>
+</section>
+
+<!-- ================= MAP ================= -->
+<section class="tab-panel" data-panel="map">
+  <p class="hint">
+    GET /{path} — map-service, port 8099. Caching reverse proxy in front of
+    <a href="https://openfreemap.org/" target="_blank" rel="noopener">OpenFreeMap</a>,
+    a free, open-source, planet-wide vector map tile API (no API key). First
+    load of any area/style fetches through to OpenFreeMap and caches to
+    disk; reloading the same area afterwards is served entirely from the
+    local cache. Rendered here with
+    <a href="https://maplibre.org/" target="_blank" rel="noopener">MapLibre GL JS</a>.
+  </p>
+  <div class="row">
+    <label for="mapStyleSelect">Style:</label>
+    <select id="mapStyleSelect">
+      <option value="liberty">Liberty</option>
+      <option value="bright">Bright</option>
+      <option value="positron">Positron</option>
+      <option value="dark">Dark</option>
+      <option value="fiord">Fiord</option>
+    </select>
+    <button id="mapLoadBtn">Load map</button>
+    <span id="mapStatus" class="status"></span>
+  </div>
+  <div id="mapContainer"></div>
 </section>
 
 <!-- ================= LAYA ================= -->
@@ -438,6 +468,7 @@
 
 <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-standalone-preset.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@5.9.0/dist/maplibre-gl.js"></script>
 <script>
 // ---------------------------------------------------------------------
 // shared helpers
@@ -544,6 +575,31 @@ document.getElementById('weatherBtn').addEventListener('click', async () => {
     const data = await fetchJson(serviceUrl(8091, path));
     resultEl.textContent = JSON.stringify(data, null, 2);
     setStatus(statusEl, data.error ? 'No match.' : 'Done.', !!data.error);
+  } catch (err) {
+    setStatus(statusEl, 'Error: ' + err.message, true);
+  }
+});
+
+// ---------------------------------------------------------------------
+// MAP (map-service, caching OpenFreeMap proxy)
+// ---------------------------------------------------------------------
+let maplibreMap = null;
+document.getElementById('mapLoadBtn').addEventListener('click', () => {
+  const style = document.getElementById('mapStyleSelect').value;
+  const statusEl = document.getElementById('mapStatus');
+  setStatus(statusEl, 'Loading…');
+  if (maplibreMap) { maplibreMap.remove(); maplibreMap = null; }
+  try {
+    maplibreMap = new maplibregl.Map({
+      container: 'mapContainer',
+      style: serviceUrl(8099, `/styles/${style}`),
+      // Portishead — same default location weather-service falls back to.
+      center: [-2.7613, 51.4847],
+      zoom: 10,
+    });
+    maplibreMap.addControl(new maplibregl.NavigationControl());
+    maplibreMap.on('load', () => setStatus(statusEl, 'Loaded.'));
+    maplibreMap.on('error', (e) => setStatus(statusEl, 'Error: ' + (e.error?.message || 'unknown'), true));
   } catch (err) {
     setStatus(statusEl, 'Error: ' + err.message, true);
   }

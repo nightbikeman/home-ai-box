@@ -25,14 +25,9 @@
 # dedicated-unprivileged-user principle above) plus a setgid, group-writable
 # directory. See the task comments in that section for the full reasoning.
 #
-# Also NFS-exports /home2/steve (read-only, scoped to host `kiwi`) so a
-# slideshow consumer running there can read photo files directly by the
-# relative path photo-library-service returns — that service deliberately
-# only returns metadata, not image bytes, so something on the consumer side
-# needs filesystem access to the same root. kiwi itself isn't part of this
-# playbook's managed hosts (it doesn't run any of this project's services,
-# it's just a consumer), so its mount is set up manually via SSH/fstab, not
-# ansible-managed here.
+# Previously NFS-exported /home2/steve read-only to host `kiwi` for a
+# slideshow consumer there; retired 2026-10-28 — the NFS section near the end
+# of the tasks now tears that export down (see there).
 #
 # The playground also serves face_review.html, a page for quickly enrolling
 # unrecognized faces straight from the scanned library: it pulls candidates
@@ -41,8 +36,7 @@
 # directory precisely so a browser can fetch them same-origin, without a new
 # service/port). That symlink needs playground_service_user to be able to
 # read photos_root, which it can't by default — granted via ACL (additive,
-# doesn't touch the existing owner/group/mode that the kiwi NFS export
-# above relies on) rather than chown/chmod.
+# doesn't touch the existing owner/group/mode) rather than chown/chmod.
 #
 # Also deploys video_scan.py alongside photo_scan.py (same CLI-not-service
 # treatment, same shared database, same photo-library group/directory) —
@@ -65,6 +59,17 @@
 # Deliberately does NOT touch ollama.service or the open-webui container
 # also running on this box — those are left alone, no tasks here reference
 # them.
+#
+# Also deploys Immich (https://immich.app, self-hosted photo/video
+# management) via Docker Compose — the one place this playbook manages a
+# multi-container stack instead of a single systemd unit. Independent of the
+# photo-library feature above (no shared database), but reads the same
+# /home2/steve/Pictures collection as a read-only Immich External Library —
+# see the Immich task section for the mount/SELinux details. Machine learning
+# (face recognition / CLIP smart search) ships disabled — see the Immich
+# section of CLAUDE.md for why and how to turn it on later. Docker Compose
+# v2 itself isn't pre-installed on this box (unlike the Docker engine) and
+# is installed here as a pinned static binary.
 #
 # This box's CPU has no GPU, hence GGML_CUDA/GGML_BLAS are pinned OFF below
 # and -march=native / GGML_NATIVE=ON are used to get the best CPU-only
@@ -150,6 +155,18 @@
     weather_service_dir: /opt/weather-service
     weather_port: 8091
 
+    # map-service — caching reverse proxy in front of OpenFreeMap
+    # (https://openfreemap.org), a free/open-source, planet-wide vector map
+    # tile API. Not a proxy for tile.openstreetmap.org, whose own usage
+    # policy forbids this — see map_service.py's docstring. Cache is
+    # colocated with the code under map_service_dir, like every other
+    # service's data here, and is capped (oldest-fetched evicted first)
+    # rather than left to grow unbounded.
+    map_service_user: map-service
+    map_service_dir: /opt/map-service
+    map_port: 8099
+    map_service_max_cache_bytes: "{{ 20 * 1024 * 1024 * 1024 }}"
+
     image_service_user: image-service
     image_service_dir: /opt/image-service
     image_service_models_dir: "{{ image_service_dir }}/models"
@@ -212,6 +229,48 @@
     photo_prefs_service_dir: /opt/photo-prefs-service
     photo_prefs_port: 8098
 
+    # Immich (self-hosted photo/video management, https://immich.app) —
+    # independent of photo_library.db, but mounts photos_root/Pictures
+    # read-only as an External Library (see the Immich task section). No
+    # access to any other part of /home2 or any other service's /opt
+    # directory.
+    immich_service_user: immich
+    immich_dir: /opt/immich
+    immich_upload_dir: "{{ immich_dir }}/upload"
+    immich_postgres_dir: "{{ immich_dir }}/postgres"
+    immich_port: 2283
+    # Host path mounted read-only into immich-server as an External Library,
+    # and the path it appears at inside the container — the latter is what
+    # gets entered as the library's import path in Immich's admin UI.
+    immich_external_library_host_path: "{{ photos_root }}/Pictures"
+    immich_external_library_container_path: /mnt/pictures
+    # Pin to current stable at execution time — check
+    # https://github.com/immich-app/immich/releases (avoid *-rc.* tags).
+    # Confirmed current stable as of 2026-10-28: v3.3.5.
+    immich_version: v3.3.5
+    # Upstream's own compose file already pins these by digest — reuse
+    # that pin and re-check it against the new release's docker-compose.yml
+    # whenever immich_version is bumped.
+    immich_postgres_image: "ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23"
+    immich_redis_image: "docker.io/valkey/valkey:9@sha256:c123e3715db63d06d4ad6964884037aa0d5d4d703939b9929954112889708e1d"
+    immich_timezone: Europe/London
+    immich_db_username: immich
+    immich_db_database_name: immich
+    # Generated once and persisted on the control node (see task below),
+    # never hardcoded. Postgres/Redis are never published to the LAN, so
+    # the blast radius is small, but it's still handled as a secret.
+    immich_db_password_file: "{{ playbook_dir }}/files/.immich_db_password"
+
+    # Docker Compose v2 CLI plugin — NOT pre-installed on this box (unlike
+    # the Docker engine itself, which is assumed pre-existing, same as
+    # ollama.service/open-webui below). Installed as a single pinned static
+    # binary into the cli-plugins dir docker-buildx already uses, rather
+    # than adding a new dnf repo for one package.
+    docker_compose_plugin_version: v5.6.0
+    docker_compose_plugin_url: "https://github.com/docker/compose/releases/download/{{ docker_compose_plugin_version }}/docker-compose-linux-x86_64"
+    docker_compose_plugin_checksum: "sha256:40343e21ca777173e69cff5dbafeb37c6f81f3b0d57d9e597f036e95eb63e76a"
+    docker_compose_plugin_dest: /usr/libexec/docker/cli-plugins/docker-compose
+
     nfs_export_path: /home2/steve
     nfs_export_client: kiwi
 
@@ -238,6 +297,7 @@
         - "{{ tts_service_user }}"
         - "{{ search_service_user }}"
         - "{{ weather_service_user }}"
+        - "{{ map_service_user }}"
         - "{{ image_service_user }}"
         - "{{ scene_service_user }}"
         - "{{ orientation_service_user }}"
@@ -245,6 +305,7 @@
         - "{{ playground_service_user }}"
         - "{{ photo_library_service_user }}"
         - "{{ photo_prefs_service_user }}"
+        - "{{ immich_service_user }}"
 
     # --- llama.cpp -------------------------------------------------------
 
@@ -584,6 +645,50 @@
     - name: Enable and start weather-service
       ansible.builtin.systemd:
         name: weather-service
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    # --- map tile caching service -------------------------------------------
+
+    - name: Ensure map-service directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ map_service_user }}"
+        group: "{{ map_service_user }}"
+        mode: "0755"
+      loop:
+        - "{{ map_service_dir }}"
+        - "{{ map_service_dir }}/cache"
+
+    - name: Install map-service Python dependencies
+      ansible.builtin.pip:
+        name:
+          - fastapi
+          - "uvicorn[standard]"
+          - requests
+        extra_args: --break-system-packages
+
+    - name: Deploy map_service.py
+      ansible.builtin.copy:
+        src: ../map_service.py
+        dest: "{{ map_service_dir }}/map_service.py"
+        owner: "{{ map_service_user }}"
+        group: "{{ map_service_user }}"
+        mode: "0644"
+      notify: restart map-service
+
+    - name: Install map-service systemd unit
+      ansible.builtin.template:
+        src: templates/map-service.service.j2
+        dest: /etc/systemd/system/map-service.service
+        mode: "0644"
+      notify: restart map-service
+
+    - name: Enable and start map-service
+      ansible.builtin.systemd:
+        name: map-service
         daemon_reload: true
         enabled: true
         state: started
@@ -928,8 +1033,7 @@
       notify: restart playground
 
     # face_review.html (below) needs to get real photo bytes into the
-    # browser to review unrecognized faces — today those are only reachable
-    # via the NFS export scoped to host kiwi. Rather than stand up a new
+    # browser to review unrecognized faces. Rather than stand up a new
     # dedicated service just to serve bytes, symlink photos_root straight
     # into the directory http.server already serves (it follows symlinks by
     # default), so the browser can fetch them same-origin as the dashboard
@@ -943,8 +1047,8 @@
     # playground_service_user has no access to photos_root otherwise (only
     # steve and, via the photo-library group, the photo-library-service side
     # do). Granted via ACL rather than chown/chmod so it only *adds*
-    # permissions and can't disturb whatever the existing owner/group/mode
-    # setup relies on for the kiwi NFS export. The default ACL on the
+    # permissions and can't disturb the existing owner/group/mode setup.
+    # The default ACL on the
     # directory covers photos steve adds later too. Unvalidated against the
     # real box from here — confirm after applying that playground_service_user
     # can actually read a real file under photos_root.
@@ -1152,32 +1256,180 @@
         enabled: true
         state: started
 
-    # --- NFS export of the photo library for kiwi's slideshow -------------
+    # --- Immich (photo/video management, Docker Compose) -------------------
+    #
+    # Independent of photo_library.db (no shared database), but reads
+    # immich_external_library_host_path (/home2/steve/Pictures) as a
+    # read-only External Library — see the SELinux labeling tasks below. No
+    # access to any other part of /home2 or any other service's /opt
+    # directory. Deployed
+    # via Docker Compose (not a hand-rolled docker run, unlike
+    # openedai-speech above) because Immich is a 4-container stack that
+    # upstream ships/documents as compose, and compose already solves the
+    # healthchecks/startup-ordering/env-wiring that a from-scratch `docker
+    # run` sequence would have to reimplement. No community.docker
+    # collection dependency added — plain ansible.builtin.command, same
+    # preference this file already shows for openedai-speech's Docker
+    # tasks.
+    #
+    # immich-machine-learning (face recognition / CLIP smart search) is
+    # deployed commented-out in the compose template — this box has no GPU
+    # and this repo is already on record being wary of extra CPU-heavy ML
+    # work here (see laya-service above). To enable it later: uncomment the
+    # immich-machine-learning service block and the model-cache volume in
+    # ansible/templates/immich-docker-compose.yml.j2, re-run the playbook.
+    # No other change needed — immich-server auto-discovers it via
+    # compose's internal DNS.
+    #
+    # Unlike every other service in this file, there is no systemd unit
+    # here — Immich's container lifecycle is entirely owned by Docker
+    # Compose's own restart policy (restart: always in the compose file).
+    # Config changes propagate via `docker compose up -d` re-applying the
+    # templated files (itself idempotent), not via a systemd `restart
+    # <service>` handler — there is nothing for a handler to restart, so
+    # none is defined below.
 
-    - name: Install NFS server utilities
-      ansible.builtin.dnf:
-        name: nfs-utils
+    - name: Install Docker Compose v2 CLI plugin (not pre-installed on this box)
+      ansible.builtin.get_url:
+        url: "{{ docker_compose_plugin_url }}"
+        dest: "{{ docker_compose_plugin_dest }}"
+        checksum: "{{ docker_compose_plugin_checksum }}"
+        mode: "0755"
+
+    - name: Ensure Immich directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ immich_service_user }}"
+        group: "{{ immich_service_user }}"
+        mode: "0755"
+      loop:
+        - "{{ immich_dir }}"
+        - "{{ immich_upload_dir }}"
+
+    # The External Library bind mount can't use :z/:Z like the upload and
+    # Postgres mounts do — Docker would recursively relabel the whole real
+    # photo collection to a container-private type on every container
+    # (re)create. Instead, label it once, persistently, as
+    # container_ro_file_t (SELinux's type for read-only container content):
+    # immich-server stays SELinux-confined and can read but never write it.
+    # Everything else that touches these files (photo_scan.py as steve, the
+    # playground's http.server) runs unconfined, so is unaffected.
+    - name: SELinux file-context rule for the Immich External Library (read-only container content)
+      community.general.sefcontext:
+        target: "{{ immich_external_library_host_path }}(/.*)?"
+        setype: container_ro_file_t
         state: present
 
-    - name: Export {{ nfs_export_path }} read-only to {{ nfs_export_client }}
+    # Runs every time, not just when the rule above changes: new files
+    # created under the path inherit the label, but files *moved* in with
+    # mv keep their old label and would be unreadable to Immich until
+    # relabeled. restorecon is a no-op (no -v output) for files already
+    # correct, so this only reports changed when it actually fixed some.
+    - name: Apply SELinux labels to the Immich External Library
+      ansible.builtin.command: restorecon -R -v {{ immich_external_library_host_path }}
+      register: immich_restorecon
+      changed_when: immich_restorecon.stdout | length > 0
+
+    # The Postgres container image starts as root and chowns/chmods this
+    # bind mount itself on first init before dropping to its internal
+    # "postgres" user via gosu (confirmed via `skopeo inspect --config` on
+    # the pinned image: User is unset/root, GOSU_VERSION is set — the same
+    # pattern the official postgres image uses) — so this directory must
+    # NOT be chowned to the immich service user or anything else; just
+    # create it and let the container take ownership on first boot.
+    - name: Ensure Immich Postgres data directory exists (ownership taken over by the container on first init — do not chown)
+      ansible.builtin.file:
+        path: "{{ immich_postgres_dir }}"
+        state: directory
+        mode: "0700"
+
+    # Generated once on the control node and reused on every subsequent
+    # run (the password lookup persists to this file) — this repo has no
+    # existing secrets-management convention (no vault use anywhere), and
+    # Postgres is never published to the LAN (see compose template), so a
+    # control-node-local generated-and-reused file is proportionate here.
+    # Restricted to A-Za-z0-9 per Immich's own example.env comment ("please
+    # use only ... without special characters or spaces").
+    - name: Generate (or reuse) the Immich Postgres password
+      ansible.builtin.set_fact:
+        immich_db_password: "{{ lookup('ansible.builtin.password', immich_db_password_file, length=32, chars=['ascii_letters', 'digits']) }}"
+      no_log: true
+
+    - name: Deploy Immich docker-compose.yml
+      ansible.builtin.template:
+        src: templates/immich-docker-compose.yml.j2
+        dest: "{{ immich_dir }}/docker-compose.yml"
+        owner: "{{ immich_service_user }}"
+        group: "{{ immich_service_user }}"
+        mode: "0644"
+
+    # mode 0640, not this repo's usual 0644 for deployed files — this is
+    # the one deployed file anywhere in this project that holds a secret
+    # (DB_PASSWORD). Keeps it unreadable to every other service's
+    # unprivileged user even though /opt/immich itself is traversable.
+    - name: Deploy Immich .env
+      ansible.builtin.template:
+        src: templates/immich.env.j2
+        dest: "{{ immich_dir }}/.env"
+        owner: "{{ immich_service_user }}"
+        group: "{{ immich_service_user }}"
+        mode: "0640"
+      no_log: true
+
+    - name: Pull Immich images
+      ansible.builtin.command: docker compose --project-directory {{ immich_dir }} pull
+      changed_when: false
+
+    # Idempotent by construction — docker compose up -d only (re)creates
+    # containers whose effective config actually changed, which is what
+    # replaces the systemd "restart <service>" handler every other service
+    # in this file uses. changed_when: false here for the same reason the
+    # openedai-speech docker tasks above use it: compose's own
+    # reconciliation, not Ansible's changed-tracking, is the source of
+    # truth for whether anything was actually touched.
+    - name: Apply Immich stack (creates/recreates containers as needed)
+      ansible.builtin.command: docker compose --project-directory {{ immich_dir }} up -d --remove-orphans
+      changed_when: false
+
+    - name: Wait for immich-server to accept connections
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ immich_port }}"
+        timeout: 120
+
+    # --- NFS export of the photo library (retired) -------------------------
+    #
+    # /home2/steve used to be NFS-exported read-only to host kiwi for its
+    # slideshow. Retired 2026-10-28 — kiwi no longer needs it. These tasks
+    # actively tear it down (rather than just being deleted) so the export,
+    # firewall opening and nfs-server don't linger on the box. Nothing else
+    # is exported from here, so nfs-server itself is stopped too.
+
+    - name: Remove {{ nfs_export_path }} export to {{ nfs_export_client }}
       ansible.builtin.lineinfile:
         path: /etc/exports
         line: "{{ nfs_export_path }} {{ nfs_export_client }}(ro,sync,no_subtree_check)"
-        create: true
+        state: absent
       notify: reexport nfs
 
-    - name: Enable and start nfs-server
-      ansible.builtin.systemd:
-        name: nfs-server
-        enabled: true
-        state: started
-
-    - name: Open firewall for NFS
+    - name: Close firewall for NFS
       ansible.posix.firewalld:
         service: nfs
         permanent: true
-        state: enabled
+        state: disabled
         immediate: true
+
+    # Flush handlers so exportfs -ra runs while nfs-server is still up,
+    # before it's stopped below.
+    - name: Re-export NFS before stopping nfs-server
+      ansible.builtin.meta: flush_handlers
+
+    - name: Stop and disable nfs-server
+      ansible.builtin.systemd:
+        name: nfs-server
+        enabled: false
+        state: stopped
 
   handlers:
     - name: restart llama-server
@@ -1201,6 +1453,12 @@
     - name: restart weather-service
       ansible.builtin.systemd:
         name: weather-service
+        daemon_reload: true
+        state: restarted
+
+    - name: restart map-service
+      ansible.builtin.systemd:
+        name: map-service
         daemon_reload: true
         state: restarted
 

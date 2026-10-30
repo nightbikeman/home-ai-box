@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Two independent systems sharing one Fedora inference box on the LAN:
+Three independent systems sharing one Fedora inference box on the LAN:
 
 1. **Voice assistant** — `voice_assistant.py`, a single-file app for a Raspberry Pi with a Google
    AIY Voice Kit. Records audio on a button press, sends it to the backend speech pipeline, speaks
@@ -13,6 +13,8 @@ Two independent systems sharing one Fedora inference box on the LAN:
    `photo_library_service.py`) plus two manually-run scanner CLIs (`photo_scan.py`,
    `video_scan.py`) that classify a photo/video collection by object/scene/face into a shared
    SQLite database, queryable by category for something like a slideshow.
+3. **Immich** — a separate, unrelated self-hosted photo/video management app
+   (https://immich.app), deployed via Docker Compose. See [Immich](#immich) below.
 
 There's no build step, no test suite, and no package manager for either — each service is a single
 Python file, deployed by Ansible. `openapi.yaml` documents every HTTP service from both systems in
@@ -68,6 +70,7 @@ this box but are unmanaged by either playbook — left alone.
 | openedai-speech | 8000 | Docker container | TTS, OpenAI-compatible `/v1/audio/speech`. Piper voices; default voice `en_US-lessac-low` mapped to `alloy`. |
 | search-service (`search_service.py`) | 8090 | systemd | `GET /search?q=&n=` — DuckDuckGo web search (`ddgs`, no API key). LLM `web_search` tool. |
 | weather-service (`weather_service.py`) | 8091 | systemd | `GET /weather?location=` — Open-Meteo geocoding + forecast, no API key. Defaults to Portishead. LLM `get_weather` tool. |
+| map-service (`map_service.py`) | 8099 | systemd | `GET /{path}` — caching reverse proxy in front of OpenFreeMap, a free/open-source, planet-wide vector map tile API. Not wired into the LLM's tool-calling. See [Map tiles](#map-tiles) below. |
 | image-service (`image_service.py`) | 8092 | systemd | `POST /analyze`, `/enroll`, `GET /enrollments`, `DELETE /enrollments/{name}` — YOLOv8n object detection + insightface face recognition. Not wired into the LLM's tool-calling. |
 | scene-service (`scene_service.py`) | 8093 | systemd | `POST /classify` — Places365 ResNet18 scene classification, top-5 labels. Not wired into the LLM's tool-calling. |
 | playground | 8094 | systemd | Static file server (stdlib `http.server`) for `services_playground.html`, `face_review.html`, and `openapi.yaml` — see [Photo/video library](#photovideo-library). |
@@ -75,6 +78,7 @@ this box but are unmanaged by either playbook — left alone.
 | orientation-service (`orientation_service.py`) | 8096 | systemd | `POST /classify-orientation` — 0/90/180/270 rotation detection (ternaus/check_orientation, exported to ONNX). Called by `photo_scan.py`/`video_scan.py` for images/frames lacking usable EXIF. Not wired into the LLM's tool-calling. |
 | laya-service (`laya_service.py` wrapping laya-serve, third-party — laya-ai.com) | 8097 | systemd | `POST /v1/systemone` — Laya AI "decision model" (ModernBERT-large, 421M, Apache-2.0), the one service on this box that needs torch (isolated in its own venv at `/opt/laya-service/venv` — every other service installs system-wide). Run via `laya_service.py`, a thin wrapper adding the same open-CORS `CORSMiddleware` every other hand-written service here uses — laya-serve's own console script ships with none, which broke `services_playground.html`'s cross-origin fetch outright. **Deployed but deliberately not wired into anything** — see [Tool calling](#tool-calling) for why. |
 | photo-prefs-service (`photo_prefs_service.py`) | 8098 | systemd | `GET /prefs`, `GET/PATCH/DELETE /prefs/{path}`, `POST /prefs/import` — centralizes `photo_slideshow`'s per-photo rotation override / hidden / orientation-checked state, previously trapped in a local JSON file per client (kiwi's), plus user-entered free-text `location`/`description` and a partial-precision `date` per photo. Deliberately its own service and SQLite DB, independent of `photo_library_service.py`/`photo_library.db` — see `PHOTO_PREFS_SERVICE_SPEC.md` at the repo root (written by a peer session on the separate `photo_slideshow` project) for the full rationale. Seeded once from kiwi's real accumulated data (`seed_data/photo_prefs_seed.json`, 1068 rotations / 132 hidden / 13158 orientation-checked, 13295 unique paths) via `POST /prefs/import`. |
+| immich-server (+ Postgres, Redis via Docker Compose) | 2283 | Docker Compose (Ansible-templated, `/opt/immich/docker-compose.yml`) | Self-hosted photo/video management (https://immich.app). A third, independent photo system — not integrated with `photo_library_service.py`/`photo_scan.py`. See [Immich](#immich) below. |
 
 Each service runs as its own dedicated, unprivileged system user matching its name (e.g.
 `llama-server`, `image-service`), not a shared human login. The combined OpenAPI spec is served at
@@ -280,6 +284,95 @@ Served statically by the `playground` service at :8094 (deployed by `backend.yml
 Not deployed anywhere — open directly in a browser on the same LAN:
 - `image_service_test.html`, `image_service_enroll.html`.
 
-`/home2/steve` is also NFS-exported read-only to host `kiwi` (unmanaged by this playbook) so a
-slideshow consumer there can read photo files directly by the relative path
-`photo_library_service` returns.
+`/home2/steve` used to be NFS-exported read-only to host `kiwi` for a slideshow consumer there.
+Retired 2026-10-28: `backend.yml`'s NFS section now actively tears it down (removes the
+`/etc/exports` line, closes the `nfs` firewalld service, stops/disables `nfs-server`) — don't
+re-add the export without checking with the user.
+
+## Map tiles
+
+`map_service.py` (port 8099) is a caching reverse proxy in front of [OpenFreeMap](https://openfreemap.org),
+giving the LAN a free, open-source, whole-planet vector map tile API with no API key.
+
+- **Deliberately not a proxy for `tile.openstreetmap.org`** — OSM's own
+  [tile usage policy](https://operations.osmfoundation.org/policies/tiles/) explicitly forbids
+  building a caching/redistributing proxy in front of it. OpenFreeMap is a separate, free,
+  open-source project built specifically to be cached and self-hosted (no API key, no rate limit),
+  so this service caches locally what would otherwise be a repeated round trip to OpenFreeMap's
+  own CDN for every tile.
+- **A single generic route** (`GET /{path}`) mirrors OpenFreeMap's own path layout 1:1 — a
+  MapLibre GL JS client points `style` at `http://<host>:8099/styles/liberty` exactly as it would
+  `https://tiles.openfreemap.org/styles/liberty`. `services_playground.html`'s "Map" tab does
+  exactly this (style picker + a live MapLibre GL JS map) as a quick visual test — note it loads
+  MapLibre GL JS pinned to `5.9.0`, not the current `6.x` latest, since v6 dropped the classic
+  `<script src>`-loadable UMD bundle in favor of ESM-only distribution; 5.x is the newest release
+  still usable without a bundler.
+- **JSON responses (style documents, TileJSON) are always fetched fresh**, never cached to disk —
+  they're small and infrequent relative to tile traffic, and the TileJSON's tile URL template
+  includes a timestamp segment that changes whenever OpenFreeMap republishes planet data. Every
+  absolute `https://tiles.openfreemap.org/...` URL inside them is rewritten to this service's own
+  base URL (derived from the incoming request) before being returned, so a client never gets
+  bounced back out to the real OpenFreeMap — everything downstream (tiles, sprites, fonts, the
+  `natural_earth` hillshade raster layer) resolves through this same cache.
+- **Everything else is cached to disk forever once fetched** — OpenFreeMap serves these with a
+  ~10-year `max-age` itself (each path is content-addressed/versioned, so a given path's bytes
+  never change), so there's nothing to invalidate.
+- **The cache has a size cap** (`MAP_SERVICE_MAX_CACHE_BYTES`, 20GiB default, set via the systemd
+  unit's `Environment=`) since it's a cache of the whole planet, on demand, with no natural
+  ceiling otherwise. A write occasionally (not on every request) triggers a check that evicts the
+  least-recently-fetched tiles first.
+- **Deliberately scoped to one hardcoded upstream host** — a caller only controls which *path* on
+  `tiles.openfreemap.org` gets fetched, never which *host*, so this isn't a general-purpose open
+  proxy / SSRF vector.
+
+## Immich
+
+A third, independent photo/video system on this box — deliberately **not** integrated with the
+Photo/video library section above. Deployed via Docker Compose rather than this repo's usual
+systemd-unit-per-service pattern, since Immich is a 4-container stack (server, Postgres+pgvector,
+Redis/Valkey, machine-learning) that upstream ships/documents as compose.
+
+- **Reads `/home2/steve/Pictures` as a read-only External Library** (added 2026-10-28), alongside
+  whatever gets uploaded directly at `http://192.168.1.109:2283`. Mounted `:ro` at `/mnt/pictures`
+  inside `immich-server` — that container path is what's entered as the library's import path in
+  Immich's admin UI (Administration → External Libraries; a manual step, not done by Ansible). The
+  two photo systems still share no database: Immich's index/thumbnails live in its own Postgres and
+  `/opt/immich/upload`, independent of `photo_library.db`. Nothing else under `/home2` is mounted.
+- **The External Library mount deliberately has no `:z`/`:Z`** (unlike the upload/Postgres
+  mounts below) — Docker would recursively relabel the whole real collection on every container
+  (re)create. Instead `backend.yml` adds a persistent `semanage fcontext` rule labeling
+  `/home2/steve/Pictures(/.*)?` as `container_ro_file_t` and runs `restorecon` on every play
+  (catches files `mv`'d in with a stale label). `immich-server` stays SELinux-confined; the
+  scanners (as `steve`) and the playground run unconfined, so the relabel doesn't affect them.
+- **Machine learning is deliberately disabled** (no face recognition / CLIP smart search) — this
+  box has no GPU and is already on record being wary of CPU-heavy ML work here (see laya-service
+  above). The `immich-machine-learning` service is present but commented out in
+  `ansible/templates/immich-docker-compose.yml.j2`; uncomment it (and the `model-cache` volume) and
+  re-run the playbook to turn it on later.
+- **No systemd unit** — unlike every other service in this file, Immich's container lifecycle is
+  owned entirely by Docker Compose's own `restart: always` policy. Config changes propagate via
+  `docker compose --project-directory /opt/immich up -d` re-applying the templated
+  `docker-compose.yml`/`.env` (idempotent itself), not an Ansible `restart <service>` handler —
+  there's no systemd unit for one to restart.
+- **Runs as root inside its containers, unlike every other service here.** The upstream
+  `immich-server` and Postgres images both run as root by design (Postgres's entrypoint drops to
+  its internal `postgres` user via `gosu` after `chown`ing its own data directory on first init;
+  `immich-server` has no documented PUID/PGID mechanism at all). This means files under
+  `/opt/immich/upload` end up root-owned on the host — expected, not a misconfiguration. Don't
+  chown `/opt/immich/upload` or `/opt/immich/postgres` to the `immich` service user; it will break
+  the containers.
+- **Bind mounts use the `:Z` SELinux relabel flag** — this box runs SELinux Enforcing, and
+  directories Ansible creates (`/opt/immich/upload`, `/opt/immich/postgres`) get the generic
+  `usr_t` label, unlike openedai-speech's Docker-managed named volumes which are labeled
+  correctly automatically. Without `:Z` on these two bind mounts in the compose template, both
+  `immich-server` and Postgres fail on every file access with a bare "Permission denied" despite
+  correct Unix ownership/mode — hit this on first deploy.
+- **Postgres/Redis are never exposed to the LAN** — only `immich-server`'s port (2283) is published;
+  the other two containers have no `ports:` entry in the compose file at all, reachable only via
+  the compose project's own internal Docker network.
+- **Docker Compose itself had to be installed** — unlike the Docker engine (assumed pre-existing on
+  this box, same as `ollama.service`/`open-webui`), the `docker compose` v2 CLI plugin was not
+  present and is installed by `backend.yml` as a single pinned static binary into
+  `/usr/libexec/docker/cli-plugins/` (where `docker-buildx` already lives), not via a new dnf repo.
+- First-time setup (creating the admin account) must be completed once by hand in the web UI at
+  `http://192.168.1.109:2283` after the first deploy — Ansible doesn't do this.

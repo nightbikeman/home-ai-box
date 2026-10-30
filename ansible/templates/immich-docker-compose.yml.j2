@@ -1,0 +1,91 @@
+#
+# Deployed by ansible/backend.yml (Immich section) from
+# ansible/templates/immich-docker-compose.yml.j2 — do not hand-edit on the
+# box, the next playbook run overwrites this file.
+#
+# Based on the upstream compose file published with this pinned release:
+# https://github.com/immich-app/immich/releases/download/{{ immich_version }}/docker-compose.yml
+# trimmed for this box:
+#   - immich-machine-learning is commented out (no face recognition / CLIP
+#     smart search yet — see CLAUDE.md). To enable: uncomment this service
+#     block AND the model-cache volume below, then re-run the playbook (or
+#     `docker compose --project-directory /opt/immich up -d` by hand).
+#     immich-server will discover it automatically via this project's
+#     internal DNS (default ML URL: http://immich-machine-learning:3003) —
+#     no other change needed.
+#   - {{ immich_external_library_host_path }} is mounted read-only at
+#     {{ immich_external_library_container_path }} for use as an External
+#     Library (import path set in Immich's admin UI, not here). Nothing else
+#     under /home2 or any other service's /opt directory is mounted.
+#   - Only immich-server publishes a port. redis/database have no `ports:`
+#     at all — reachable only from other containers on this compose
+#     project's own internal bridge network, never from the LAN.
+#
+# The upload and Postgres bind mounts below carry the :Z SELinux relabel flag (this box is
+# Enforcing) — Ansible creates these as plain host directories (usr_t),
+# unlike openedai-speech's named `docker volume`s, which Docker labels
+# correctly on its own. :Z (not :z) is correct since each directory is
+# private to exactly one container. Without it both immich-server and
+# Postgres fail with "Permission denied" on every file access despite
+# correct Unix ownership/mode — confirmed by hitting this on first deploy.
+
+name: immich
+
+services:
+  immich-server:
+    container_name: immich_server
+    image: ghcr.io/immich-app/immich-server:{{ immich_version }}
+    volumes:
+      - {{ immich_upload_dir }}:/data:Z
+      # Deliberately no :z/:Z — labeled persistently as container_ro_file_t
+      # by backend.yml instead (see the comment there).
+      - {{ immich_external_library_host_path }}:{{ immich_external_library_container_path }}:ro
+      - /etc/localtime:/etc/localtime:ro
+    env_file:
+      - .env
+    ports:
+      - "{{ immich_port }}:2283"
+    depends_on:
+      - redis
+      - database
+    restart: always
+    healthcheck:
+      disable: false
+
+  # Disabled initially — see header comment above.
+  # immich-machine-learning:
+  #   container_name: immich_machine_learning
+  #   image: ghcr.io/immich-app/immich-machine-learning:{{ immich_version }}
+  #   volumes:
+  #     - model-cache:/cache
+  #   env_file:
+  #     - .env
+  #   restart: always
+  #   healthcheck:
+  #     disable: false
+
+  redis:
+    container_name: immich_redis
+    image: {{ immich_redis_image }}
+    healthcheck:
+      test: redis-cli ping | grep -q PONG || exit 1
+    restart: always
+
+  database:
+    container_name: immich_postgres
+    image: {{ immich_postgres_image }}
+    environment:
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_USER: ${DB_USERNAME}
+      POSTGRES_DB: ${DB_DATABASE_NAME}
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    volumes:
+      - {{ immich_postgres_dir }}:/var/lib/postgresql/data:Z
+    shm_size: 128mb
+    restart: always
+    healthcheck:
+      disable: false
+
+# Only needed once immich-machine-learning is uncommented above.
+# volumes:
+#   model-cache:
