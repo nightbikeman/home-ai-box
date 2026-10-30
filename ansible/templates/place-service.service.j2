@@ -1,0 +1,18 @@
+[Unit]
+Description=Place lookup service (nearest hill, national park / landscape) for the LAN
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{ place_service_dir }}
+Environment=PLACE_SERVICE_DATA_DIR={{ place_service_data_dir }}
+Environment=PLACE_SERVICE_DEFAULT_RADIUS_M={{ place_default_radius_m }}
+Environment=PLACE_SERVICE_REFRESH_SECONDS={{ place_refresh_seconds }}
+ExecStart=/usr/bin/python3 -m uvicorn place_service:app --host 0.0.0.0 --port {{ place_port }}
+Restart=always
+User={{ place_service_user }}
+Group={{ place_service_user }}
+
+[Install]
+WantedBy=multi-user.target

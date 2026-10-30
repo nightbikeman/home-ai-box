@@ -11,7 +11,7 @@ info:
     global server — OpenAPI has no first-class notion of "one spec, many
     hosts."
 
-    Eight of these (search, weather, map, image, scene, orientation,
+    Nine of these (search, weather, map, place, image, scene, orientation,
     photo-library, photo-prefs) are this project's own FastAPI services;
     their request schemas here were cross-checked against each service's
     live auto-generated schema at `/openapi.json`, but their *response*
@@ -39,6 +39,16 @@ tags:
       map-service (map_service.py) — port 8099. Caching reverse proxy in
       front of OpenFreeMap (https://openfreemap.org), a free/open-source,
       planet-wide vector map tile API. Not wired into the LLM's
+      tool-calling.
+  - name: place
+    description: >-
+      place-service (place_service.py) — port 8100. Nearest named hill (The
+      Database of British and Irish Hills, CC BY 4.0 —
+      www.hill-bagging.co.uk/dobih) and containing national park / national
+      landscape / national scenic area (ONS, Natural England, Natural
+      Resources Wales, Scottish Government — all Open Government Licence)
+      for a lat/lon. Datasets are downloaded and auto-refreshed by the
+      service itself. Called by photo_scan.py; not wired into the LLM's
       tool-calling.
   - name: image
     description: image-service (image_service.py) — port 8092
@@ -210,6 +220,123 @@ paths:
           description: The upstream request to OpenFreeMap failed (timeout, connection error, etc).
           content:
             text/plain: { schema: { type: string } }
+
+  /hill:
+    servers:
+      - url: http://{host}:8100
+        variables: { host: { default: 192.168.1.109 } }
+    get:
+      tags: [place]
+      summary: Nearest named hill within a radius
+      operationId: nearestHill
+      parameters:
+        - $ref: "#/components/parameters/Latitude"
+        - $ref: "#/components/parameters/Longitude"
+        - $ref: "#/components/parameters/RadiusM"
+        - $ref: "#/components/parameters/HillClassification"
+      responses:
+        "200":
+          description: "The nearest hill, or `near: false` if none is within radius_m."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HillResult" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+        "503": { $ref: "#/components/responses/PlaceDataNotLoaded" }
+
+  /area:
+    servers:
+      - url: http://{host}:8100
+        variables: { host: { default: 192.168.1.109 } }
+    get:
+      tags: [place]
+      summary: Protected areas containing a point
+      description: >
+        Every GB national park, national landscape (England's and Wales'
+        former AONBs) and Scottish national scenic area the point lies
+        inside — empty if none, and possibly more than one.
+      operationId: containingAreas
+      parameters:
+        - $ref: "#/components/parameters/Latitude"
+        - $ref: "#/components/parameters/Longitude"
+      responses:
+        "200":
+          description: Containing areas.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [areas]
+                properties:
+                  areas: { type: array, items: { $ref: "#/components/schemas/ProtectedArea" } }
+        "422": { $ref: "#/components/responses/ValidationError" }
+        "503": { $ref: "#/components/responses/PlaceDataNotLoaded" }
+
+  /place:
+    servers:
+      - url: http://{host}:8100
+        variables: { host: { default: 192.168.1.109 } }
+    get:
+      tags: [place]
+      summary: Nearest hill and containing areas in one call
+      description: /hill and /area combined — what photo_scan.py calls for each photo with EXIF GPS.
+      operationId: place
+      parameters:
+        - $ref: "#/components/parameters/Latitude"
+        - $ref: "#/components/parameters/Longitude"
+        - $ref: "#/components/parameters/RadiusM"
+        - $ref: "#/components/parameters/HillClassification"
+      responses:
+        "200":
+          description: Both lookups.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hill, areas]
+                properties:
+                  hill: { $ref: "#/components/schemas/HillResult" }
+                  areas: { type: array, items: { $ref: "#/components/schemas/ProtectedArea" } }
+        "422": { $ref: "#/components/responses/ValidationError" }
+        "503": { $ref: "#/components/responses/PlaceDataNotLoaded" }
+
+  /status:
+    servers:
+      - url: http://{host}:8100
+        variables: { host: { default: 192.168.1.109 } }
+    get:
+      tags: [place]
+      summary: Dataset versions, refresh state and attribution
+      description: >
+        One entry per source (hills, national_parks,
+        national_landscapes_england, national_landscapes_wales,
+        national_scenic_areas). Each area source is re-checked every
+        PLACE_SERVICE_REFRESH_SECONDS (default 7 days); a failed or invalid
+        download keeps the previous data in service and shows up here as
+        last_error. hills is updated manually (auto_refresh false) — a new
+        hillcsv.zip installed by ansible/backend.yml.
+      operationId: placeStatus
+      responses:
+        "200":
+          description: Per-dataset state.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [datasets, attribution]
+                properties:
+                  datasets:
+                    type: object
+                    additionalProperties:
+                      type: object
+                      properties:
+                        loaded: { type: boolean }
+                        features: { type: integer }
+                        version: { type: [string, "null"], description: "DoBIH release, e.g. \"v18.6\"; null for area sources." }
+                        fetched_at: { type: [string, "null"], format: date-time, description: When the data in service was downloaded. }
+                        last_checked_at: { type: [string, "null"], format: date-time }
+                        last_error: { type: [string, "null"] }
+                        auto_refresh: { type: boolean, description: "false for hills — updated manually, not by the service." }
+                  attribution: { type: array, items: { type: string } }
 
   /analyze:
     servers:
@@ -449,7 +576,10 @@ paths:
         person's name (case-insensitive). face_review.html's internal
         "permanently ignore this face" sentinel name is excluded from
         literal-name matches, so it can't be browsed as if it were a real
-        enrolled person.
+        enrolled person. Also matches a photo's places (recorded by
+        photo_scan.py from EXIF GPS via place-service): a protected area or
+        hill name, or a designation (national_park, national_landscape,
+        national_scenic_area).
       operationId: listPhotos
       parameters:
         - name: category
@@ -548,11 +678,25 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [scene, object, face]
+                required: [scene, object, face, area, hill]
                 properties:
                   scene: { type: array, items: { $ref: "#/components/schemas/CategoryBucket" } }
                   object: { type: array, items: { $ref: "#/components/schemas/CategoryBucket" } }
                   face: { type: array, items: { $ref: "#/components/schemas/CategoryBucket" } }
+                  area:
+                    type: array
+                    description: Protected areas photos were taken in (from EXIF GPS).
+                    items:
+                      type: object
+                      required: [label, designation, count]
+                      properties:
+                        label: { type: string }
+                        designation: { type: string, enum: [national_park, national_landscape, national_scenic_area] }
+                        count: { type: integer }
+                  hill:
+                    type: array
+                    description: Hills photos were taken near (from EXIF GPS).
+                    items: { $ref: "#/components/schemas/CategoryBucket" }
 
   /videos:
     servers:
@@ -1055,6 +1199,25 @@ components:
           items: { type: number }
           minItems: 4
           maxItems: 4
+    HillResult:
+      type: object
+      required: [near, radius_m]
+      properties:
+        near: { type: boolean, description: "false = no hill within radius_m; every other field below is then absent." }
+        radius_m: { type: number }
+        name: { type: string, description: "As DoBIH has it, alternative names in brackets, e.g. \"Ben Nevis [Beinn Nibheis]\"." }
+        distance_m: { type: integer }
+        height_m: { type: [number, "null"] }
+        classification: { type: array, items: { type: string }, description: "DoBIH list codes, e.g. [\"Ma\", \"M\"]." }
+        hill_number: { type: integer, description: DoBIH hill number. }
+        latitude: { type: number }
+        longitude: { type: number }
+    ProtectedArea:
+      type: object
+      required: [name, designation]
+      properties:
+        name: { type: string, example: Exmoor }
+        designation: { type: string, enum: [national_park, national_landscape, national_scenic_area] }
     CategoryBucket:
       type: object
       required: [label, count]
@@ -1109,7 +1272,38 @@ components:
           additionalProperties: { type: string, pattern: '^\d{4}(-\d{2}(-\d{2})?)?$' }
           description: relative_path -> partial date (YYYY / YYYY-MM / YYYY-MM-DD), only for paths with one set. Optional on import.
 
+  parameters:
+    Latitude:
+      name: lat
+      in: query
+      required: true
+      schema: { type: number, minimum: -90, maximum: 90 }
+    Longitude:
+      name: lon
+      in: query
+      required: true
+      schema: { type: number, minimum: -180, maximum: 180 }
+    RadiusM:
+      name: radius_m
+      in: query
+      required: false
+      schema: { type: number, exclusiveMinimum: 0, maximum: 50000 }
+      description: Defaults to PLACE_SERVICE_DEFAULT_RADIUS_M (500).
+    HillClassification:
+      name: classification
+      in: query
+      required: false
+      schema: { type: string, default: "" }
+      description: >
+        Comma-separated DoBIH codes; only hills on any of these lists match.
+        Case-sensitive — "M" is Munros, "Ma" Marilyns.
+
   responses:
+    PlaceDataNotLoaded:
+      description: That dataset has never loaded (e.g. first start with no network) — see /status.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorDetail" }
     BadRequest:
       description: Invalid input (bad image, wrong face count, oversized upload, etc).
       content:

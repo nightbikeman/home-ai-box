@@ -71,6 +71,7 @@ this box but are unmanaged by either playbook — left alone.
 | search-service (`search_service.py`) | 8090 | systemd | `GET /search?q=&n=` — DuckDuckGo web search (`ddgs`, no API key). LLM `web_search` tool. |
 | weather-service (`weather_service.py`) | 8091 | systemd | `GET /weather?location=` — Open-Meteo geocoding + forecast, no API key. Defaults to Portishead. LLM `get_weather` tool. |
 | map-service (`map_service.py`) | 8099 | systemd | `GET /{path}` — caching reverse proxy in front of OpenFreeMap, a free/open-source, planet-wide vector map tile API. Not wired into the LLM's tool-calling. See [Map tiles](#map-tiles) below. |
+| place-service (`place_service.py`) | 8100 | systemd | `GET /place`, `/hill`, `/area`, `/status` — nearest named hill within a configurable radius (Database of British and Irish Hills) plus the national park / national landscape / national scenic area a lat/lon is inside. Called by `photo_scan.py` to tag photos from EXIF GPS; not wired into the LLM's tool-calling (the Pi has no location). See [Place lookups](#place-lookups) below. |
 | image-service (`image_service.py`) | 8092 | systemd | `POST /analyze`, `/enroll`, `GET /enrollments`, `DELETE /enrollments/{name}` — YOLOv8n object detection + insightface face recognition. Not wired into the LLM's tool-calling. |
 | scene-service (`scene_service.py`) | 8093 | systemd | `POST /classify` — Places365 ResNet18 scene classification, top-5 labels. Not wired into the LLM's tool-calling. |
 | playground | 8094 | systemd | Static file server (stdlib `http.server`) for `services_playground.html`, `face_review.html`, and `openapi.yaml` — see [Photo/video library](#photovideo-library). |
@@ -194,6 +195,15 @@ python3 video_scan.py [options]
   physical orientation doesn't change mid-clip); the applied rotation is recorded in
   `videos.rotation_degrees`.
 
+`photo_scan.py` also reads each photo's EXIF GPS and, if present, asks place-service (`/place`) for
+the nearest hill and any containing protected area, stored in a separate `places` table
+(`place_type` `area`/`hill`) plus `photos.latitude`/`longitude`/`places_checked_at` — a separate
+table because `tags.tag_type`'s `CHECK` constraint can't be widened in place in SQLite. A
+place-service failure never fails the photo: `places_checked_at` stays NULL and existing places are
+kept. `--places-only` does just the place lookup (no ML calls) for `ok` photos with
+`places_checked_at IS NULL` — how the existing library gets backfilled; add `--force` to redo every
+photo, e.g. after a dataset update. Videos aren't place-tagged (`cv2` doesn't expose container GPS).
+
 Both are idempotent on `(mtime, size)` — an unchanged file already recorded as `ok` is skipped at no
 classification cost. Shared flags: `--force` (reclassify everything, e.g. after enrolling a new
 face), `--only-unresolved` (reclassify just files with a currently-unrecognized face),
@@ -214,6 +224,10 @@ service directory, rather than running any service as `steve`.
   `random`. Returns `{"path", "filename"}` only, never image bytes.
 - `GET /categories` / `GET /video-categories` — label counts per tag type (`scene`/`object`/`face`).
 - `GET /photos/faces?path=` — every face tag recorded for one photo, including its bounding box.
+
+`/photos`' `category` also matches a photo's place names (`Exmoor`, `Ben Nevis [Beinn Nibheis]`) or
+designations (`national_park`, `national_landscape`, `national_scenic_area`), and `/categories`
+includes `area`/`hill` counts — photos only.
 
 `category` accepts a literal scene/object/face label, or two reserved values: `face`/`faces` (any
 detected face regardless of recognition) and `unknown_face`/`unknown_faces` (detected but not
@@ -288,6 +302,43 @@ Not deployed anywhere — open directly in a browser on the same LAN:
 Retired 2026-10-28: `backend.yml`'s NFS section now actively tears it down (removes the
 `/etc/exports` line, closes the `nfs` firewalld service, stops/disables `nfs-server`) — don't
 re-add the export without checking with the user.
+
+## Place lookups
+
+`place_service.py` (port 8100) answers "where is this?" for a lat/lon from five open datasets, all
+requested as WGS84 GeoJSON/CSV so nothing needs reprojecting:
+
+| Source key | Data | Licence |
+|---|---|---|
+| `hills` | [Database of British and Irish Hills](https://www.hill-bagging.co.uk/dobih) `hillcsv.zip` (v18.6: 21,576 hills incl. Ireland/IoM) | CC BY 4.0 |
+| `national_parks` | ONS National Parks (Dec 2022) GB BGC V3 — all 15 GB parks | OGL v3 |
+| `national_landscapes_england` | Natural England AONB/National Landscapes feature service, generalised to ~20m server-side | OGL |
+| `national_landscapes_wales` | NRW AONBs via DataMapWales WFS (its English half of Wye Valley is dropped; names tidied via `WALES_DISPLAY_NAMES`) | OGL |
+| `national_scenic_areas` | Scottish Government NSA OGC feature service (40 NSAs) | OGL |
+
+- **Hill lookup** — nearest hill within `radius_m` (default `PLACE_SERVICE_DEFAULT_RADIUS_M`, 500;
+  cap 50 km), optional `classification` filter on DoBIH codes (case-sensitive: `M` ≠ `Ma`). Names are
+  returned verbatim, including bracketed alternatives.
+- **Area lookup** — shapely `STRtree` point-in-polygon; can return more than one area (an NSA inside a
+  national park). Wye Valley is in both the England and Wales layers and is de-duplicated.
+- **The service downloads its own area data** into `/opt/place-service/data`. A background thread
+  re-checks each area source every `PLACE_SERVICE_REFRESH_SECONDS` (7 days) via
+  conditional GET (ETag/Last-Modified) where supported, else a content hash (GeoJSON sources hash only
+  `features` — the Scottish feature server embeds a per-request `timeStamp`). New data is
+  parsed and validated (required columns / minimum feature counts) before replacing anything; a bad
+  download keeps the old data and appears as `last_error` in `/status`. A layer that has never loaded
+  returns 503.
+- **The hills (DoBIH) layer is updated manually, never by the service** — hill-bagging.co.uk
+  refuses scripted downloads (as of 2026-10-30 the server resets the connection for a plain
+  `requests` fetch; a browser download works), and the user chose a manual update over working
+  around that. To install/update: download `hillcsv.zip` from
+  https://www.hill-bagging.co.uk/dobih/downloads/ (new releases roughly twice a year) into
+  `ansible/files/hillcsv.zip` (gitignored) and re-run `backend.yml` — a changed file is copied to
+  `/opt/place-service/data/hills.zip` and the service restarted. `/status` shows the installed
+  version, `auto_refresh: false`, and `fetched_at` as the file's mtime. Without it, `/hill`/`/place`
+  return 503.
+- A new ONS national parks edition (e.g. Dec 2026) is a different dataset item, not an update to the
+  pinned one — bump its URL in `SOURCES` by hand.
 
 ## Map tiles
 

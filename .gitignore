@@ -6,3 +6,4 @@ speech.mp3
 voice_assistant.log
 ansible/files/*.onnx
 ansible/files/.immich_db_password
+ansible/files/hillcsv.zip

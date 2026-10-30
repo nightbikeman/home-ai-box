@@ -116,6 +116,7 @@
   <button class="tab-btn active" data-tab="search">Search</button>
   <button class="tab-btn" data-tab="weather">Weather</button>
   <button class="tab-btn" data-tab="map">Map</button>
+  <button class="tab-btn" data-tab="places">Places</button>
   <button class="tab-btn" data-tab="laya">Laya</button>
   <button class="tab-btn" data-tab="prefs">Photo Prefs</button>
   <button class="tab-btn" data-tab="detect">Detect</button>
@@ -161,6 +162,35 @@
     <span id="weatherStatus" class="status"></span>
   </div>
   <pre id="weatherResult"></pre>
+</section>
+
+<!-- ================= PLACES ================= -->
+<section class="tab-panel" data-panel="places">
+  <p class="hint">
+    GET /place, /hill, /area, /status — place-service, port 8100. Nearest
+    named hill within a radius (The Database of British and Irish Hills,
+    CC BY 4.0 —
+    <a href="https://www.hill-bagging.co.uk/dobih" target="_blank" rel="noopener">hill-bagging.co.uk/dobih</a>)
+    and any national park / national landscape / national scenic area the
+    point is inside (ONS, Natural England, NRW, Scottish Government — OGL).
+    Defaults to the summit of Ben Nevis. Radius blank = the service's
+    default (500 m); classification is an optional comma-separated list of
+    DoBIH codes, e.g. <code>M</code> (Munros) or <code>Ma</code> (Marilyns).
+  </p>
+  <div class="row">
+    <input type="number" id="placeLat" value="56.7969" step="any" placeholder="lat" style="max-width:120px">
+    <input type="number" id="placeLon" value="-5.0036" step="any" placeholder="lon" style="max-width:120px">
+    <input type="number" id="placeRadius" min="1" max="50000" placeholder="radius m" style="max-width:110px">
+    <input type="text" id="placeClass" placeholder="classification" style="max-width:130px">
+  </div>
+  <div class="row">
+    <button id="placeBtn">Place</button>
+    <button id="placeHillBtn">Hill only</button>
+    <button id="placeAreaBtn">Area only</button>
+    <button id="placeStatusBtn">Status</button>
+    <span id="placeStatus" class="status"></span>
+  </div>
+  <pre id="placeResult"></pre>
 </section>
 
 <!-- ================= MAP ================= -->
@@ -579,6 +609,42 @@ document.getElementById('weatherBtn').addEventListener('click', async () => {
     setStatus(statusEl, 'Error: ' + err.message, true);
   }
 });
+
+// ---------------------------------------------------------------------
+// PLACES (place-service: nearest hill + protected areas)
+// ---------------------------------------------------------------------
+async function placeRequest(endpoint) {
+  const statusEl = document.getElementById('placeStatus');
+  const resultEl = document.getElementById('placeResult');
+  const params = new URLSearchParams();
+  if (endpoint !== '/status') {
+    const lat = document.getElementById('placeLat').value.trim();
+    const lon = document.getElementById('placeLon').value.trim();
+    if (!lat || !lon) { setStatus(statusEl, 'Enter a lat and lon.', true); return; }
+    params.set('lat', lat);
+    params.set('lon', lon);
+    const radius = document.getElementById('placeRadius').value.trim();
+    const cls = document.getElementById('placeClass').value.trim();
+    if (endpoint !== '/area') {
+      if (radius) params.set('radius_m', radius);
+      if (cls) params.set('classification', cls);
+    }
+  }
+  setStatus(statusEl, 'Fetching…');
+  resultEl.textContent = '';
+  try {
+    const query = params.toString();
+    const data = await fetchJson(serviceUrl(8100, query ? `${endpoint}?${query}` : endpoint));
+    resultEl.textContent = JSON.stringify(data, null, 2);
+    setStatus(statusEl, 'Done.');
+  } catch (err) {
+    setStatus(statusEl, 'Error: ' + err.message, true);
+  }
+}
+document.getElementById('placeBtn').addEventListener('click', () => placeRequest('/place'));
+document.getElementById('placeHillBtn').addEventListener('click', () => placeRequest('/hill'));
+document.getElementById('placeAreaBtn').addEventListener('click', () => placeRequest('/area'));
+document.getElementById('placeStatusBtn').addEventListener('click', () => placeRequest('/status'));
 
 // ---------------------------------------------------------------------
 // MAP (map-service, caching OpenFreeMap proxy)

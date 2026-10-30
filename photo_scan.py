@@ -49,11 +49,30 @@ Options:
                            for benchmarking, or chunking a long run)
     --dry-run              walk + print what would be processed, no HTTP
                            calls or database writes
+    --places-only          skip classification entirely and only (re)do the
+                           place lookup for already-classified ('ok') photos
+                           whose places_checked_at is NULL — i.e. never
+                           checked, or place-service was unreachable last
+                           time. No ML calls, just an EXIF read and one cheap
+                           place-service request per photo with GPS, so this
+                           is how the existing library gets backfilled. With
+                           --force, redoes every 'ok' photo (e.g. after
+                           place-service picked up a new dataset release).
+
+Place tagging: a photo with EXIF GPS is looked up in place-service (/place,
+port 8100) — the nearest named hill within its default radius, and any
+national park / national landscape / national scenic area it was taken in —
+and the results stored in the places table (a separate table rather than new
+tags rows, since tags.tag_type's CHECK constraint can't be widened in place
+in SQLite). A place-service failure never fails the photo itself: it's
+logged, places_checked_at is left NULL, and the next --places-only run
+retries it. A photo with no GPS is recorded as checked with no places.
 """
 
 import argparse
 import io
 import logging
+import math
 import os
 import sqlite3
 import time
@@ -83,8 +102,11 @@ DEFAULT_DB_PATH = Path(__file__).parent / "photo_library.db"
 IMAGE_SERVICE_URL = "http://localhost:8092/analyze"
 SCENE_SERVICE_URL = "http://localhost:8093/classify"
 ORIENTATION_SERVICE_URL = "http://localhost:8096/classify-orientation"
+PLACE_SERVICE_URL = "http://localhost:8100/place"
 
 EXIF_ORIENTATION_TAG = 274
+EXIF_GPS_IFD = 0x8825
+GPS_LATITUDE_REF, GPS_LATITUDE, GPS_LONGITUDE_REF, GPS_LONGITUDE = 1, 2, 3, 4
 
 # A clean, unambiguous rotation-only EXIF tag needs no ML call at all —
 # image_service.py/scene_service.py apply ImageOps.exif_transpose()
@@ -153,6 +175,18 @@ CREATE TABLE IF NOT EXISTS tags (
 
 CREATE INDEX IF NOT EXISTS idx_tags_photo_id ON tags(photo_id);
 CREATE INDEX IF NOT EXISTS idx_tags_type_label ON tags(tag_type, label COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS places (
+    id          INTEGER PRIMARY KEY,
+    photo_id    INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    place_type  TEXT NOT NULL CHECK (place_type IN ('area', 'hill')),
+    label       TEXT NOT NULL,
+    designation TEXT,
+    distance_m  REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_places_photo_id ON places(photo_id);
+CREATE INDEX IF NOT EXISTS idx_places_type_label ON places(place_type, label COLLATE NOCASE);
 """
 
 
@@ -179,6 +213,16 @@ def ensure_rotation_column(conn):
         conn.execute("ALTER TABLE photos ADD COLUMN rotation_degrees INTEGER")
 
 
+def ensure_place_columns(conn):
+    """EXIF GPS position (NULL if the photo has none) and when place-service
+    was last successfully consulted for it — NULL means never, or it was
+    unreachable, and is what --places-only picks up."""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(photos)")}
+    for col, col_type in (("latitude", "REAL"), ("longitude", "REAL"), ("places_checked_at", "TEXT")):
+        if col not in existing:
+            conn.execute(f"ALTER TABLE photos ADD COLUMN {col} {col_type}")
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Scan and classify new photos into the photo-library database.")
     parser.add_argument("--photos-root", type=Path, default=DEFAULT_PHOTOS_ROOT)
@@ -189,6 +233,7 @@ def parse_args():
     parser.add_argument("--only-unresolved", action="store_true")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--places-only", action="store_true")
     return parser.parse_args()
 
 
@@ -284,10 +329,63 @@ def correct_orientation(data, filename):
         return buf.getvalue(), rotation_degrees
 
 
+def read_gps(data):
+    """(latitude, longitude) in decimal degrees from EXIF GPS, or None if
+    the photo has none or it's unusable. 0,0 is rejected — it's what some
+    cameras write before getting a fix, not a real position."""
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            gps = image.getexif().get_ifd(EXIF_GPS_IFD)
+    except (UnidentifiedImageError, OSError):
+        return None
+
+    def to_degrees(dms, ref):
+        degrees, minutes, seconds = (float(v) for v in dms)
+        value = degrees + minutes / 60 + seconds / 3600
+        if isinstance(ref, bytes):
+            ref = ref.decode(errors="ignore")
+        return -value if str(ref).strip().upper() in ("S", "W") else value
+
+    try:
+        lat = to_degrees(gps[GPS_LATITUDE], gps.get(GPS_LATITUDE_REF, "N"))
+        lon = to_degrees(gps[GPS_LONGITUDE], gps.get(GPS_LONGITUDE_REF, "E"))
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon)) or abs(lat) > 90 or abs(lon) > 180:
+        return None
+    if lat == 0 and lon == 0:
+        return None
+    return lat, lon
+
+
+def lookup_places(data):
+    """Returns (gps, places, checked): gps is (lat, lon) or None, places a
+    list of (place_type, label, designation, distance_m) tuples, and checked
+    False only when place-service itself failed — which is logged here and
+    deliberately never raised, so it can't fail a photo's classification."""
+    gps = read_gps(data)
+    if gps is None:
+        return None, [], True
+    try:
+        resp = requests.get(PLACE_SERVICE_URL, params={"lat": gps[0], "lon": gps[1]}, timeout=REQUEST_TIMEOUT)
+        resp.raise_for_status()
+        result = resp.json()
+    except Exception as exc:
+        logger.warning(f"place-service lookup failed for {gps}: {exc}")
+        return gps, [], False
+    places = [("area", area["name"], area["designation"], None) for area in result["areas"]]
+    if result["hill"]["near"]:
+        places.append(("hill", result["hill"]["name"], None, result["hill"]["distance_m"]))
+    return gps, places, True
+
+
 def classify_photo(full_path):
-    """Call image-service and scene-service for one photo. Raises on failure."""
+    """Call image-service and scene-service for one photo, plus
+    place-service if it has GPS. Raises on classification failure only."""
     with open(full_path, "rb") as f:
         data = f.read()
+    # Before orientation correction — a rotated re-save drops the EXIF.
+    place_result = lookup_places(data)
     data, rotation_applied = correct_orientation(data, full_path.name)
     analyze_resp = requests.post(
         IMAGE_SERVICE_URL, files={"image": (full_path.name, data)}, timeout=REQUEST_TIMEOUT
@@ -297,7 +395,12 @@ def classify_photo(full_path):
         SCENE_SERVICE_URL, files={"image": (full_path.name, data)}, timeout=REQUEST_TIMEOUT
     )
     classify_resp.raise_for_status()
-    return analyze_resp.json(), classify_resp.json(), rotation_applied
+    return analyze_resp.json(), classify_resp.json(), rotation_applied, place_result
+
+
+def places_for_path(full_path):
+    with open(full_path, "rb") as f:
+        return lookup_places(f.read())
 
 
 def build_tags(analyze_result, classify_result):
@@ -315,7 +418,26 @@ def build_tags(analyze_result, classify_result):
     return tags
 
 
-def save_result(conn, relative_path, filename, stat, status, error_message, tags, rotation_degrees=None):
+def save_places(conn, photo_id, place_result):
+    """place_result=None clears everything (an errored photo). A failed
+    lookup keeps whatever places were recorded before — an outage mid
+    --places-only --force shouldn't wipe existing tags — and just marks the
+    photo for retry."""
+    gps, places, checked = place_result or (None, [], True)
+    conn.execute(
+        "UPDATE photos SET latitude = ?, longitude = ?, places_checked_at = ? WHERE id = ?",
+        (*(gps if gps else (None, None)), datetime.now(timezone.utc).isoformat() if checked else None, photo_id),
+    )
+    if not checked:
+        return
+    conn.execute("DELETE FROM places WHERE photo_id = ?", (photo_id,))
+    conn.executemany(
+        "INSERT INTO places (photo_id, place_type, label, designation, distance_m) VALUES (?, ?, ?, ?, ?)",
+        [(photo_id, *place) for place in places],
+    )
+
+
+def save_result(conn, relative_path, filename, stat, status, error_message, tags, rotation_degrees=None, place_result=None):
     now = datetime.now(timezone.utc).isoformat()
     conn.execute(
         """
@@ -349,7 +471,49 @@ def save_result(conn, relative_path, filename, stat, status, error_message, tags
             for tag_type, label, confidence, box in tags
         ],
     )
+    # An errored photo has no place lookup either (place_result=None); its
+    # stale places from a previous ok scan of an older version of the file
+    # are cleared too.
+    save_places(conn, photo_id, place_result)
     conn.commit()
+
+
+def run_places_only(conn, args):
+    """--places-only: place lookup for already-'ok' photos, no classification."""
+    where = "status = 'ok'" if args.force else "status = 'ok' AND places_checked_at IS NULL"
+    rows = conn.execute(f"SELECT id, relative_path FROM photos WHERE {where} ORDER BY relative_path").fetchall()
+    if args.limit is not None:
+        rows = rows[: args.limit]
+    logger.info(f"--places-only: {len(rows)} photo(s) to look up")
+    if args.dry_run:
+        for _, relative_path in rows:
+            print(relative_path)
+        return
+
+    with_places = failed = missing = 0
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        futures = {
+            pool.submit(places_for_path, args.photos_root / relative_path): (photo_id, relative_path)
+            for photo_id, relative_path in rows
+        }
+        for processed, future in enumerate(as_completed(futures), start=1):
+            photo_id, relative_path = futures[future]
+            try:
+                place_result = future.result()
+            except OSError as exc:
+                # Deleted/moved since it was scanned — leave it for a normal scan.
+                logger.warning(f"could not read {relative_path}: {exc}")
+                missing += 1
+            else:
+                save_places(conn, photo_id, place_result)
+                conn.commit()
+                if not place_result[2]:
+                    failed += 1
+                elif place_result[1]:
+                    with_places += 1
+            if processed % PROGRESS_EVERY == 0 or processed == len(rows):
+                logger.info(f"progress: {processed}/{len(rows)} (with places={with_places} lookup failed={failed} unreadable={missing})")
+    logger.info(f"done: {with_places} photo(s) tagged with places, {failed} lookup failure(s), {missing} unreadable")
 
 
 def main():
@@ -359,6 +523,13 @@ def main():
     conn.executescript(SCHEMA_SQL)
     ensure_face_box_columns(conn)
     ensure_rotation_column(conn)
+    ensure_place_columns(conn)
+
+    if args.places_only:
+        run_places_only(conn, args)
+        conn.close()
+        return
+
     existing = load_existing(conn)
     logger.info(f"loaded {len(existing)} existing photo record(s) from {args.db}")
 
@@ -393,9 +564,9 @@ def main():
         for future in as_completed(futures):
             full_path, relative_path, stat = futures[future]
             try:
-                analyze_result, classify_result, rotation_applied = future.result()
+                analyze_result, classify_result, rotation_applied, place_result = future.result()
                 tags = build_tags(analyze_result, classify_result)
-                save_result(conn, relative_path, full_path.name, stat, "ok", None, tags, rotation_applied)
+                save_result(conn, relative_path, full_path.name, stat, "ok", None, tags, rotation_applied, place_result)
                 new_count += 1
             except Exception as exc:
                 logger.warning(f"failed to classify {relative_path}: {exc}")

@@ -19,7 +19,9 @@ category lookup, for both photos and videos — see its own comment below.
     GET /categories
         -> {"scene":  [{"label", "count"}, ...],
             "object": [{"label", "count"}, ...],
-            "face":   [{"label", "count"}, ...]}   # label=null = unrecognized face
+            "face":   [{"label", "count"}, ...],   # label=null = unrecognized face
+            "area":   [{"label", "designation", "count"}, ...],
+            "hill":   [{"label", "count"}, ...]}
 
     GET /videos?category=<name>&limit=<n>&offset=<n>&random=<bool>
         -> {"videos": [{"path", "filename"}, ...], "count": <n returned this page>}
@@ -45,6 +47,14 @@ category lookup, for both photos and videos — see its own comment below.
         (see video_scan.py's build_video_tags), which discards which frame
         a face came from, so a single stored position per video person
         would be misleading; not recorded there.
+
+Photos also match on place: photo_scan.py looks up each photo's EXIF GPS in
+place-service and records the containing protected area(s) and nearest hill
+in the places table — so category=Exmoor or category=Ben Nevis [Beinn
+Nibheis] works too, as does a designation (national_park,
+national_landscape, national_scenic_area) for any photo in one of those.
+/categories reports these under "area" and "hill". Photos only — video_scan.py
+doesn't read GPS.
 
 Both /photos+/categories and /videos+/video-categories share the same
 underlying query shape (see _query_media/_query_categories below) — photos
@@ -126,6 +136,18 @@ CREATE TABLE IF NOT EXISTS tags (
 CREATE INDEX IF NOT EXISTS idx_tags_photo_id ON tags(photo_id);
 CREATE INDEX IF NOT EXISTS idx_tags_type_label ON tags(tag_type, label COLLATE NOCASE);
 
+CREATE TABLE IF NOT EXISTS places (
+    id          INTEGER PRIMARY KEY,
+    photo_id    INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    place_type  TEXT NOT NULL CHECK (place_type IN ('area', 'hill')),
+    label       TEXT NOT NULL,
+    designation TEXT,
+    distance_m  REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_places_photo_id ON places(photo_id);
+CREATE INDEX IF NOT EXISTS idx_places_type_label ON places(place_type, label COLLATE NOCASE);
+
 -- Mirrors video_scan.py's schema exactly (same duplication convention as
 -- the photos/tags half above) — a separate table pair, not an ALTER to the
 -- photos table, so this never touches the existing photo data/schema.
@@ -186,11 +208,13 @@ def get_connection():
     return conn
 
 
-def _query_media(table, tag_table, id_col, category, limit, offset, random):
+def _query_media(table, tag_table, id_col, category, limit, offset, random, with_places=False):
     """Shared shape behind /photos and /videos — table/tag_table/id_col are
     internal constants (never request input), so the same "safe to
     interpolate" justification already used for order_clause applies to
-    them too."""
+    them too. with_places (photos only) also matches the places table, as a
+    UNION rather than a join so a photo with places but no tags still
+    matches."""
     q = category.strip().lower()
     # ORDER BY can't be a bound parameter — safe here since it's only ever
     # one of two fixed literal strings, never derived from request input.
@@ -199,8 +223,8 @@ def _query_media(table, tag_table, id_col, category, limit, offset, random):
     # "face"/"faces" = any detected face regardless of recognition;
     # "unknown_face"/"unknown_faces" = detected but not recognized (label IS
     # NULL) — narrower than the first, used to feed face_review.html.
-    sql = f"""
-        SELECT DISTINCT m.relative_path, m.filename
+    tag_sql = f"""
+        SELECT m.relative_path, m.filename
         FROM {table} m
         JOIN {tag_table} t ON t.{id_col} = m.id
         WHERE m.status = 'ok'
@@ -208,6 +232,16 @@ def _query_media(table, tag_table, id_col, category, limit, offset, random):
                 OR (:q IN ('face', 'faces') AND t.tag_type = 'face')
                 OR (:q NOT IN ('face', 'faces', 'unknown_face', 'unknown_faces', :ignored)
                     AND LOWER(t.label) = :q) )
+    """
+    place_sql = """
+        UNION
+        SELECT m.relative_path, m.filename
+        FROM photos m
+        JOIN places pl ON pl.photo_id = m.id
+        WHERE m.status = 'ok' AND (LOWER(pl.label) = :q OR pl.designation = :q)
+    """ if with_places else ""
+    sql = f"""
+        SELECT DISTINCT relative_path, filename FROM ({tag_sql} {place_sql}) m
         ORDER BY {order_clause}
         LIMIT :limit OFFSET :offset
     """
@@ -252,6 +286,28 @@ def _query_categories(tag_table, id_col):
     return result
 
 
+def _query_place_categories():
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT place_type, label, designation, COUNT(DISTINCT photo_id) AS count
+            FROM places
+            GROUP BY place_type, label, designation
+            ORDER BY place_type, count DESC
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+    result = {"area": [], "hill": []}
+    for place_type, label, designation, count in rows:
+        entry = {"label": label, "count": count}
+        if place_type == "area":
+            entry["designation"] = designation
+        result[place_type].append(entry)
+    return result
+
+
 @app.get("/photos")
 def get_photos(
     category: str = Query(..., min_length=1),
@@ -259,7 +315,7 @@ def get_photos(
     offset: int = Query(0, ge=0),
     random: bool = Query(False),
 ):
-    photos = _query_media("photos", "tags", "photo_id", category, limit, offset, random)
+    photos = _query_media("photos", "tags", "photo_id", category, limit, offset, random, with_places=True)
     return {"photos": photos, "count": len(photos)}
 
 
@@ -289,7 +345,7 @@ def get_photo_faces(path: str = Query(..., min_length=1)):
 
 @app.get("/categories")
 def get_categories():
-    return _query_categories("tags", "photo_id")
+    return {**_query_categories("tags", "photo_id"), **_query_place_categories()}
 
 
 @app.get("/videos")

@@ -167,6 +167,19 @@
     map_port: 8099
     map_service_max_cache_bytes: "{{ 20 * 1024 * 1024 * 1024 }}"
 
+    # place-service — nearest DoBIH hill + containing national park /
+    # national landscape / national scenic area for a lat/lon, used by
+    # photo_scan.py to tag photos from EXIF GPS. Downloads and auto-refreshes
+    # its own area datasets into place_service_data_dir (see
+    # place_service.py's docstring for sources/licences); the DoBIH hills
+    # data is the one manual exception, installed by the task below.
+    place_service_user: place-service
+    place_service_dir: /opt/place-service
+    place_service_data_dir: "{{ place_service_dir }}/data"
+    place_port: 8100
+    place_default_radius_m: 500
+    place_refresh_seconds: "{{ 7 * 24 * 3600 }}"
+
     image_service_user: image-service
     image_service_dir: /opt/image-service
     image_service_models_dir: "{{ image_service_dir }}/models"
@@ -298,6 +311,7 @@
         - "{{ search_service_user }}"
         - "{{ weather_service_user }}"
         - "{{ map_service_user }}"
+        - "{{ place_service_user }}"
         - "{{ image_service_user }}"
         - "{{ scene_service_user }}"
         - "{{ orientation_service_user }}"
@@ -689,6 +703,68 @@
     - name: Enable and start map-service
       ansible.builtin.systemd:
         name: map-service
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    # --- place lookup service (hills + protected areas) --------------------
+
+    - name: Ensure place-service directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ place_service_user }}"
+        group: "{{ place_service_user }}"
+        mode: "0755"
+      loop:
+        - "{{ place_service_dir }}"
+        - "{{ place_service_data_dir }}"
+
+    - name: Install place-service Python dependencies
+      ansible.builtin.pip:
+        name:
+          - fastapi
+          - "uvicorn[standard]"
+          - requests
+          - shapely
+        extra_args: --break-system-packages
+
+    # The DoBIH hills layer is updated manually — hill-bagging.co.uk refuses
+    # scripted downloads, so place-service never fetches it itself. To
+    # install or update: download hillcsv.zip by hand from
+    # https://www.hill-bagging.co.uk/dobih/downloads/ into
+    # ansible/files/hillcsv.zip (gitignored) and re-run this playbook — a
+    # changed file is copied over and the service restarted to load it.
+    # Without the file, /hill and /place return 503.
+    - name: Install place-service DoBIH hills data from ansible/files/hillcsv.zip, if present
+      ansible.builtin.copy:
+        src: files/hillcsv.zip
+        dest: "{{ place_service_data_dir }}/hills.zip"
+        owner: "{{ place_service_user }}"
+        group: "{{ place_service_user }}"
+        mode: "0644"
+      when: (playbook_dir + '/files/hillcsv.zip') is file
+      notify: restart place-service
+
+    - name: Deploy place_service.py
+      ansible.builtin.copy:
+        src: ../place_service.py
+        dest: "{{ place_service_dir }}/place_service.py"
+        owner: "{{ place_service_user }}"
+        group: "{{ place_service_user }}"
+        mode: "0644"
+      notify: restart place-service
+
+    - name: Install place-service systemd unit
+      ansible.builtin.template:
+        src: templates/place-service.service.j2
+        dest: /etc/systemd/system/place-service.service
+        mode: "0644"
+      notify: restart place-service
+
+    - name: Enable and start place-service
+      ansible.builtin.systemd:
+        name: place-service
         daemon_reload: true
         enabled: true
         state: started
@@ -1459,6 +1535,12 @@
     - name: restart map-service
       ansible.builtin.systemd:
         name: map-service
+        daemon_reload: true
+        state: restarted
+
+    - name: restart place-service
+      ansible.builtin.systemd:
+        name: place-service
         daemon_reload: true
         state: restarted
 
