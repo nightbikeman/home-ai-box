@@ -58,7 +58,15 @@ This box has no GPU (AMD FX-8120, AVX only, no AVX2/FMA) — everything below ru
 llama.cpp/whisper.cpp are built with `GGML_CUDA`/`GGML_BLAS` off and `-march=native`; the
 image/scene services use ONNX Runtime's `CPUExecutionProvider` specifically to avoid needing torch
 at runtime. `backend_threads: 8` is used for both C++ builds and matches the thread count
-llama-server/whisper-server run with. `ollama.service` and an `open-webui` container also run on
+llama-server/whisper-server run with.
+
+Python deps are pip-installed system-wide (`--break-system-packages`, into
+`/usr/local/lib/python3.X`), so a Fedora upgrade that bumps the system Python (3.14 → 3.15,
+Dec 2026) takes every Python service down with `No module named uvicorn` until `backend.yml` is
+re-run. Packages with no PyPI wheel for a brand-new CPython come from dnf instead
+(`python3-onnxruntime`, `python3-scikit-image`, `python3-scipy`); the laya venv is
+auto-recreated when its `pyvenv.cfg` version no longer matches. After the re-run, services that hit
+systemd's start limit need `systemctl reset-failed` + `restart`. `ollama.service` and an `open-webui` container also run on
 this box but are unmanaged by either playbook — left alone.
 
 ## Backend services (all on the Fedora box)

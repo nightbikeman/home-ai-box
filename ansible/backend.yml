@@ -296,6 +296,16 @@
           - git
           - make
           - python3-pip
+          # onnxruntime (image/scene/orientation services) comes from Fedora,
+          # not pip: PyPI's onnxruntime wheels lag new CPython releases (none
+          # for 3.15 when Fedora 45 moved to it, which took those services
+          # down), while Fedora rebuilds python3-onnxruntime alongside each
+          # new system Python.
+          - python3-onnxruntime
+          # insightface's compiled deps, for the same reason: no PyPI wheel
+          # for a brand-new CPython means pip falls back to a source build.
+          - python3-scikit-image
+          - python3-scipy
         state: present
 
     - name: Create dedicated per-service system users
@@ -803,8 +813,9 @@
           - fastapi
           - "uvicorn[standard]"
           - python-multipart
-          - onnxruntime
-          - insightface
+          # Pinned below 2.x: image_service.py was written/tested against
+          # 1.0.x; bump deliberately after checking FaceAnalysis still works.
+          - "insightface<2"
           - numpy
           - pillow
         extra_args: --break-system-packages
@@ -887,7 +898,6 @@
           - fastapi
           - "uvicorn[standard]"
           - python-multipart
-          - onnxruntime
           - numpy
           - pillow
         extra_args: --break-system-packages
@@ -959,7 +969,6 @@
           - fastapi
           - "uvicorn[standard]"
           - python-multipart
-          - onnxruntime
           - numpy
           - pillow
         extra_args: --break-system-packages
@@ -1038,6 +1047,27 @@
       loop:
         - "{{ laya_service_dir }}"
         - "{{ laya_service_cache_dir }}"
+
+    # A venv is tied to the Python minor version it was created with: after a
+    # system Python upgrade (e.g. 3.14 -> 3.15) its bin/python3 symlink
+    # silently follows /usr/bin/python3 while its packages stay in the old
+    # lib/python3.X/site-packages, so every import fails. Recreate it when
+    # its recorded version no longer matches the system interpreter.
+    - name: Check laya-service venv matches the system Python version
+      ansible.builtin.shell: |
+        cfg={{ laya_service_dir }}/venv/pyvenv.cfg
+        [ -f "$cfg" ] || exit 0
+        want=$(/usr/bin/python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+        have=$(sed -n 's/^version *= *\([0-9]*\.[0-9]*\).*/\1/p' "$cfg")
+        [ "$have" = "$want" ] || echo stale
+      register: laya_venv_check
+      changed_when: false
+
+    - name: Remove stale laya-service venv (built for an older Python)
+      ansible.builtin.file:
+        path: "{{ laya_service_dir }}/venv"
+        state: absent
+      when: laya_venv_check.stdout == "stale"
 
     - name: Install laya-service Python dependencies (isolated venv — see note above)
       ansible.builtin.pip:
