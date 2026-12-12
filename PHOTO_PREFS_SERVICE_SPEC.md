@@ -2,8 +2,8 @@
 
 Written by the `photo_slideshow` session (`/home/steve/src/photos`) for this
 repo's session to implement — not built here, just handed off with
-everything needed to build it. Seed data is already sitting in this repo at
-`seed_data/photo_prefs_seed.json` (see below).
+everything needed to build it. Seed data lives locally at
+`seed_data/photo_prefs_seed.json` (gitignored, not in the repo; see below).
 
 ## Why
 
@@ -141,7 +141,8 @@ Shaped to closely match the *current* local JSON file
 
 ## Seed data
 
-`seed_data/photo_prefs_seed.json` (already in this repo, written by the
+`seed_data/photo_prefs_seed.json` (local only and gitignored, since it holds real personal
+photo paths; written by the
 `photo_slideshow` session) is kiwi's real, already-accumulated preference
 data as of today — not test/sample data. Shape matches `GET /prefs`'s
 response exactly, so it can be handed straight to `POST /prefs/import` with

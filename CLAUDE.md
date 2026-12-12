@@ -252,7 +252,8 @@ interactively while browsing, not via a batch scan — so it's a separate servic
 `rotation_degrees` meaning (a one-time scan-time EXIF correction, not a live user override — see
 `PHOTO_PREFS_SERVICE_SPEC.md` at the repo root for the full rationale). Written to and designed by a
 peer session working on the separate `photo_slideshow` project (`/home/steve/src/photos`); seeded
-once from kiwi's real accumulated local-file data (`seed_data/photo_prefs_seed.json`) via
+once from kiwi's real accumulated local-file data (`seed_data/photo_prefs_seed.json`, gitignored and local only, since it lists real personal photo
+paths; removed from git history 2026-12-12) via
 `POST /prefs/import` — kiwi's own file remains authoritative until `photo_slideshow` itself migrates
 to call this service, a separate follow-up task.
 

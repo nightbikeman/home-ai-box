@@ -7,3 +7,6 @@ voice_assistant.log
 ansible/files/*.onnx
 ansible/files/.immich_db_password
 ansible/files/hillcsv.zip
+
+# Real personal photo paths; local only, never commit (removed from history 2026-12-12)
+seed_data/
